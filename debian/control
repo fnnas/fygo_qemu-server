@@ -4,6 +4,8 @@ Priority: optional
 Maintainer: Proxmox Support Team <support@proxmox.com>
 Build-Depends: debhelper-compat (= 13),
                libclass-methodmaker-perl,
+               libegl1 <!nocheck>,
+               libgl1 <!nocheck>,
                libglib2.0-dev,
                libio-multiplex-perl,
                libjson-c-dev,
