@@ -3757,8 +3757,8 @@ sub config_to_command {
     push @$devices, PVE::QemuServer::NVMe::controller_devices($conf, $vmid, $arch, $machine_type);
     my $nvme_groups = PVE::QemuServer::NVMe::topology($conf);
     my @automatic_fdp_devices;
-    my $usbdisk_model_checked;
     my %thunderbolt_drives;
+    my $usbdisk_model_checked;
 
     PVE::QemuConfig->foreach_volume(
         $conf,
@@ -3900,10 +3900,14 @@ sub config_to_command {
                 push @$devices, '-drive', $drive_cmd;
             }
 
+            # Keep all dock assignments, including unplugged disks, for port reservations and
+            # selecting the same built-in disk on a Thunderbolt 3 dock across reboots.
             if ($drive->{'nvme-dock'}) {
                 $thunderbolt_drives{$ds} = $drive;
                 return;
             }
+            # Keep the block node for storage operations, and omit the guest device.
+            return if $drive->{disconnected};
             if (!$usbdisk_model_checked && !$dry_run && $drive->{interface} eq 'usbdisk'
                 && defined($drive->{model})) {
                 PVE::QemuServer::USB::assert_usbdisk_model_supported($kvm_binary);
@@ -4147,10 +4151,10 @@ sub vm_devices_list {
 }
 
 sub vm_deviceplug {
-    my ($storecfg, $conf, $vmid, $deviceid, $device, $arch, $machine_type) = @_;
+    my ($storecfg, $conf, $vmid, $deviceid, $device, $arch, $machine_type, $reuse_backend) = @_;
 
     my $devices_list = vm_devices_list($vmid);
-    if ($deviceid =~ /^usbdisk\d+$/ && !defined($conf->{$deviceid})) {
+    if ($deviceid =~ /^usbdisk\d+$/ && !defined($conf->{$deviceid}) && !$reuse_backend) {
         # A failed hotplug may have left a frontend or backend behind when
         # cleanup also failed. Recreate it from the current request rather
         # than adopting a possibly different pending disk or set of options.
@@ -4183,14 +4187,14 @@ sub vm_deviceplug {
     } elsif ($deviceid =~ m/^(virtio)(\d+)$/) {
         qemu_iothread_add($vmid, $deviceid, $device);
 
-        qemu_driveadd($storecfg, $vmid, $device);
+        qemu_driveadd($storecfg, $vmid, $device) if !$reuse_backend;
         my $devicefull =
             print_drivedevice_full($storecfg, $conf, $vmid, $device, $arch, $machine_type);
 
         qemu_deviceadd($vmid, $devicefull);
         eval { qemu_deviceaddverify($vmid, $deviceid); };
         if (my $err = $@) {
-            eval { qemu_drivedel($vmid, $deviceid); };
+            eval { qemu_drivedel($vmid, $deviceid) if !$reuse_backend; };
             warn $@ if $@;
             die $err;
         }
@@ -4215,7 +4219,7 @@ sub vm_deviceplug {
     } elsif ($deviceid =~ m/^(scsi|usbdisk)(\d+)$/) {
         qemu_findorcreatescsihw($storecfg, $conf, $vmid, $device, $arch, $machine_type)
             if $device->{interface} eq 'scsi';
-        qemu_driveadd($storecfg, $vmid, $device);
+        qemu_driveadd($storecfg, $vmid, $device) if !$reuse_backend;
 
         my $devicefull =
             print_drivedevice_full($storecfg, $conf, $vmid, $device, $arch, $machine_type);
@@ -4223,11 +4227,12 @@ sub vm_deviceplug {
         eval {
             qemu_deviceadd($vmid, $devicefull);
             $added = 1;
-            qemu_deviceaddverify($vmid, $deviceid) if $device->{interface} eq 'usbdisk';
+            qemu_deviceaddverify($vmid, $deviceid)
+                if $reuse_backend || $device->{interface} eq 'usbdisk';
         };
         if (my $err = $@) {
             my $cleanup_backend = 1;
-            if ($added && $device->{interface} eq 'usbdisk') {
+            if ($added && ($reuse_backend || $device->{interface} eq 'usbdisk')) {
                 eval {
                     qemu_devicedel($vmid, $deviceid);
                     qemu_devicedelverify($vmid, $deviceid);
@@ -4240,7 +4245,7 @@ sub vm_deviceplug {
                     $cleanup_backend = 0;
                 }
             }
-            if ($cleanup_backend) {
+            if ($cleanup_backend && !$reuse_backend) {
                 eval { qemu_drivedel($vmid, $deviceid); };
                 warn $@ if $@;
             }
@@ -4276,19 +4281,42 @@ sub vm_deviceplug {
 
 # fixme: this should raise exceptions on error!
 sub vm_deviceunplug {
-    my ($vmid, $conf, $deviceid) = @_;
+    my ($vmid, $conf, $deviceid, $keep_backend) = @_;
 
     my $devices_list = vm_devices_list($vmid);
     if (!defined($devices_list->{$deviceid})) {
         # A previous attempt may have removed the USB frontend before its
         # block backend failed to detach. Complete that cleanup on retry.
-        qemu_drivedel($vmid, $deviceid)
-            if $deviceid =~ m/^usbdisk\d+$/ && defined($conf->{$deviceid});
+        if (!$keep_backend && $deviceid =~ /^(?:scsi|virtio|usbdisk)\d+$/ && $conf->{$deviceid}) {
+            my $drive = parse_drive($deviceid, $conf->{$deviceid});
+            qemu_drivedel($vmid, $deviceid)
+                if $drive->{disconnected} || $deviceid =~ /^usbdisk/;
+            if ($drive->{disconnected}) {
+                if ($drive->{interface} eq 'virtio') {
+                    qemu_iothread_del($vmid, $deviceid, $drive);
+                } elsif (
+                    $drive->{interface} eq 'scsi'
+                    && ($conf->{scsihw} // '') eq 'virtio-scsi-single'
+                ) {
+                    qemu_deletescsihw($conf, $vmid, $deviceid);
+                    qemu_iothread_del($vmid, "virtioscsi$drive->{index}", $drive);
+                }
+            }
+        }
         return 1;
     }
 
     my $bootdisks = PVE::QemuServer::Drive::get_bootdisks($conf);
     die "can't unplug bootdisk '$deviceid'\n" if grep { $_ eq $deviceid } @$bootdisks;
+
+    if ($keep_backend) {
+        mon_cmd($vmid, 'device_del', id => $deviceid);
+        # PCI SHPC can take longer than five seconds to power off the slot.
+        # SCSI and USB remove the disk directly on their controller's bus.
+        my $timeout = $deviceid =~ /^virtio\d+$/ ? 15 : undef;
+        qemu_devicedelverify($vmid, $deviceid, $timeout);
+        return 1;
+    }
 
     if (
         $deviceid eq 'tablet'
@@ -4432,14 +4460,14 @@ sub qemu_deviceaddverify {
 }
 
 my sub thunderbolt_device_unplug {
-    my ($vmid, $id, $drive_id) = @_;
+    my ($vmid, $id, $drive_id, $keep_backend) = @_;
     my $devices = vm_devices_list($vmid);
     qemu_devicedel($vmid, $id) if $devices->{$id};
     qemu_devicedelverify($vmid, $id, 10);
     if ($drive_id) {
         # The USB4 router can be removed before its PCIe endpoint is drained.
         qemu_devicedelverify($vmid, $drive_id, 10);
-        qemu_drivedel($vmid, $drive_id);
+        qemu_drivedel($vmid, $drive_id) if !$keep_backend;
     }
 }
 
@@ -4480,6 +4508,46 @@ my sub thunderbolt_check_dock_bridge {
     die "skip\n";
 }
 
+my sub thunderbolt_update_dock_connection {
+    my ($vmid, $conf, $id, $dock) = @_;
+    my (undef, $docks) = PVE::QemuServer::Thunderbolt::topology($conf, {});
+    my $old = $docks->{$id};
+    # Moving a dock and changing its connection in one edit requires a restart.
+    for my $key (qw(host parent port)) {
+        die "skip\n" if ($old->{$key} // '') ne ($dock->{$key} // '');
+    }
+    return if !$dock->{active};
+    return if !safe_boolean_ne($old->{disconnected}, $dock->{disconnected});
+
+    my $path = "/machine/peripheral/$id";
+    my $cable = eval { mon_cmd($vmid, 'qom-get', path => $path, property => 'x-cable'); };
+    die "skip\n" if !defined($cable);
+    my $connected = !$dock->{disconnected};
+    if (safe_boolean_ne($cable, $connected)) {
+        mon_cmd(
+            $vmid, 'qom-set',
+            path => $path,
+            property => 'x-cable',
+            value => $connected ? JSON::true : JSON::false,
+        );
+    }
+    return if $connected;
+
+    # QEMU disconnects the whole subtree. Its PCIe endpoints can still be draining.
+    my %subtree = ($id => 1);
+    for my $dock_id (keys %$docks) {
+        $subtree{$dock_id} = 1 if ($docks->{$dock_id}->{parent} // '') eq $id;
+    }
+    PVE::QemuConfig->foreach_volume(
+        $conf,
+        sub {
+            my ($drive_id, $drive) = @_;
+            qemu_devicedelverify($vmid, $drive_id, 10)
+                if $subtree{ $drive->{'nvme-dock'} // '' };
+        },
+    );
+}
+
 my sub thunderbolt_disk_mode {
     my ($conf, $id, $drive) = @_;
     my %drives;
@@ -4499,7 +4567,7 @@ my sub thunderbolt_disk_mode {
 }
 
 my sub thunderbolt_disk_plug {
-    my ($storecfg, $conf, $vmid, $id, $drive) = @_;
+    my ($storecfg, $conf, $vmid, $id, $drive, $reuse_backend) = @_;
     my $dock_id = $drive->{'nvme-dock'};
     my $port = $drive->{'nvme-dock-port'} or die "skip\n";
     my %next = (%$conf, $id => PVE::QemuServer::Drive::print_drive($drive));
@@ -4523,16 +4591,41 @@ my sub thunderbolt_disk_plug {
         $id, $dock_id, $dock->{root}, $port, $drive->{serial}, $identity,
     );
     # Recover from an earlier hotplug whose cleanup could not finish.
-    thunderbolt_device_unplug($vmid, $device, $id);
+    thunderbolt_device_unplug($vmid, $device, $id, $reuse_backend);
     eval {
-        qemu_driveadd($storecfg, $vmid, $drive);
+        qemu_driveadd($storecfg, $vmid, $drive) if !$reuse_backend;
         qemu_deviceadd($vmid, $spec);
         qemu_deviceaddverify($vmid, $device);
     };
     if (my $err = $@) {
-        eval { thunderbolt_device_unplug($vmid, $device, $id) };
+        eval { thunderbolt_device_unplug($vmid, $device, $id, $reuse_backend) };
         warn $@ if $@;
         die $err;
+    }
+}
+
+my sub thunderbolt_set_builtin_nvme_connection {
+    my ($vmid, $id, $drive) = @_;
+    my $path = "/machine/peripheral/$drive->{'nvme-dock'}";
+    my $supported = eval {
+        mon_cmd($vmid, 'qom-get', path => $path, property => 'x-dock-nvme-hotplug');
+    };
+    # Existing QEMU processes may have a dock with a cold-only embedded namespace.
+    die "skip\n" if !$supported;
+    my $backend = mon_cmd($vmid, 'qom-get', path => $path, property => 'drive');
+    die "skip\n" if ($backend // '') ne "drive-$id";
+
+    my $disconnected = $drive->{disconnected};
+    mon_cmd(
+        $vmid, 'qom-set',
+        path => $path,
+        property => 'x-nvme-disconnected',
+        value => $disconnected ? JSON::true : JSON::false,
+    );
+    if ($disconnected) {
+        qemu_devicedelverify($vmid, $id, 10);
+    } else {
+        qemu_deviceaddverify($vmid, $id);
     }
 }
 
@@ -5300,8 +5393,11 @@ sub vmconfig_hotplug_pending {
                 die "skip\n" if $@;
                 my $dock = $docks->{$opt};
                 # An empty dock is a config entry with no QEMU frontend.
-                die "skip\n" if defined($conf->{$opt}) || ($dock->{active} && !$hotplug_features->{usb});
-                if ($dock->{active}) {
+                die "skip\n" if !$hotplug_features->{usb}
+                    && ($dock->{active} || defined($conf->{$opt}));
+                if (defined($conf->{$opt})) {
+                    thunderbolt_update_dock_connection($vmid, $conf, $opt, $dock);
+                } elsif ($dock->{active}) {
                     thunderbolt_check_port($vmid, $dock->{root}, $dock->{parent}, $dock->{port});
                     thunderbolt_check_dock_bridge($vmid, $dock->{parent}, $dock->{port});
                     thunderbolt_device_unplug($vmid, $opt);
@@ -5742,6 +5838,40 @@ my sub vmconfig_replace_usbdisk {
     return 1;
 }
 
+my sub disconnected_disk_identity_options {
+    my ($conf, $id, $drive) = @_;
+    my $interface = $drive->{interface};
+    return ('cid') if $interface eq 'emmc' || $interface eq 'sdcard';
+    return ('serial', 'vendor', 'product') if $interface eq 'scsi';
+    return ('serial', 'model') if $interface eq 'usbdisk';
+    return ('serial') if $interface ne 'nvme';
+
+    if ($drive->{'nvme-dock'}) {
+        # Unplugging an embedded namespace keeps its controller, including Identify data.
+        return () if thunderbolt_disk_mode($conf, $id, $drive) eq 'builtin';
+    } else {
+        # A shared controller can still be exposed through the other namespace disks.
+        for my $key (grep { /^nvme\d+$/ && $_ ne $id } keys %$conf) {
+            my $peer = parse_drive($key, $conf->{$key}) or next;
+            return () if defined($peer->{'nvme-controller'})
+                && $peer->{'nvme-controller'} == $drive->{index};
+        }
+    }
+    return ('serial', PVE::QemuServer::Thunderbolt::nvme_options());
+}
+
+my sub disk_frontend_settings_for_compare {
+    my ($drive, @ignore) = @_;
+    my %options = %$drive;
+    delete $options{$_} for qw(disconnected backup replicate size), @ignore;
+    # Treat omitted editor defaults as equivalent without ignoring backend changes.
+    delete $options{discard} if ($options{discard} // '') eq 'ignore';
+    delete $options{$_} for grep { !$options{$_} } qw(iothread ro ssd);
+    delete $options{removable}
+        if $drive->{interface} eq 'usbdisk' && ($options{removable} // 1);
+    return print_drive(\%options);
+}
+
 sub vmconfig_update_disk {
     my ($storecfg, $conf, $hotplug, $vmid, $opt, $value, $arch, $machine_type) = @_;
 
@@ -5752,11 +5882,71 @@ sub vmconfig_update_disk {
         my $oldmedia = $old_drive->{media} || 'disk';
         die "unable to change media type\n" if $media ne $oldmedia;
 
+        # A disconnected frontend can be recreated with new identity settings.
+        # Only consider those settings after establishing that the connection
+        # change or the existing detached disk is targeting the same device.
+        my @identity;
+        if ($media eq 'disk' && ($drive->{disconnected} || $old_drive->{disconnected})
+            && $drive->{file} eq $old_drive->{file}
+            && !safe_string_ne($drive->{'nvme-dock'}, $old_drive->{'nvme-dock'})
+            && !safe_string_ne($drive->{'nvme-dock-port'}, $old_drive->{'nvme-dock-port'})) {
+            @identity = disconnected_disk_identity_options($conf, $opt, $old_drive);
+        }
+        my $frontend_unchanged =
+            disk_frontend_settings_for_compare($drive, @identity)
+            eq disk_frontend_settings_for_compare($old_drive, @identity);
+
+        if ($drive->{disconnected} && $old_drive->{disconnected} && $frontend_unchanged
+            && grep { safe_string_ne($drive->{$_}, $old_drive->{$_}) } @identity) {
+            # There is no frontend to change. Save the settings for its next connection.
+            return 1;
+        }
+
+        if (safe_boolean_ne($drive->{disconnected}, $old_drive->{disconnected})) {
+            # Legacy -drive backends can be deleted automatically with the frontend.
+            die "skip\n"
+                if !$hotplug
+                || !PVE::QemuServer::Machine::is_machine_version_at_least($machine_type, 10, 0)
+                || ($drive->{interface} !~ /^(?:scsi|virtio|usbdisk)$/
+                    && !$drive->{'nvme-dock'});
+            # A simultaneous backend or topology change must not take effect half-way.
+            die "skip\n" if !$frontend_unchanged;
+
+            my $bootdisks = PVE::QemuServer::Drive::get_bootdisks($conf);
+            die "skip\n" if grep { $_ eq $opt } @$bootdisks;
+            die "block node for disk '$opt' not found\n"
+                if !PVE::QemuServer::Blockdev::get_named_node($vmid, "drive-$opt");
+
+            my $tb_mode = $drive->{'nvme-dock'}
+                ? thunderbolt_disk_mode($conf, $opt, $drive)
+                : undef;
+            return 1 if defined($tb_mode) && $tb_mode eq 'parked';
+            if (defined($tb_mode) && $tb_mode eq 'builtin') {
+                thunderbolt_set_builtin_nvme_connection($vmid, $opt, $drive);
+            } elsif ($drive->{disconnected}) {
+                if ($drive->{'nvme-dock-port'}) {
+                    thunderbolt_device_unplug($vmid, "tb-$opt", $opt, 1);
+                } else {
+                    vm_deviceunplug($vmid, $conf, $opt, 1);
+                }
+            } elsif ($drive->{'nvme-dock-port'}) {
+                thunderbolt_disk_plug($storecfg, $conf, $vmid, $opt, $drive, 1);
+            } else {
+                assert_running_usbdisk_model_support($vmid, $drive)
+                    if $drive->{interface} eq 'usbdisk';
+                vm_deviceplug($storecfg, $conf, $vmid, $opt, $drive, $arch, $machine_type, 1);
+            }
+            return 1;
+        }
+
         if (!drive_is_cdrom($old_drive)) {
 
             if ($drive->{file} ne $old_drive->{file}) {
 
-                die "skip\n" if !$hotplug || $drive->{interface} =~ m/^(nvme|emmc|sdcard)$/;
+                die "skip\n"
+                    if !$hotplug
+                    || $old_drive->{disconnected}
+                    || $drive->{interface} =~ m/^(nvme|emmc|sdcard)$/;
 
                 return vmconfig_replace_usbdisk(
                     $storecfg, $conf, $vmid, $opt, $drive, $old_drive, $arch, $machine_type,
@@ -5778,6 +5968,7 @@ sub vmconfig_update_disk {
                     )
                     || safe_string_ne($drive->{iothread}, $old_drive->{iothread})
                     || safe_string_ne($drive->{queues}, $old_drive->{queues})
+                    || safe_string_ne($drive->{serial}, $old_drive->{serial})
                     || safe_string_ne($drive->{product}, $old_drive->{product})
                     || safe_string_ne($drive->{cache}, $old_drive->{cache})
                     || safe_string_ne($drive->{ssd}, $old_drive->{ssd})
@@ -5881,6 +6072,8 @@ sub vmconfig_update_disk {
         }
     }
 
+    # A new disconnected disk is prepared at the next start.
+    die "skip\n" if $drive->{disconnected};
     if ($hotplug && $drive->{'nvme-dock-port'}) {
         return thunderbolt_disk_plug($storecfg, $conf, $vmid, $opt, $drive);
     }
@@ -8890,6 +9083,7 @@ sub bootorder_from_legacy {
             my ($ds, $drive) = @_;
 
             return if $drive->{interface} eq 'emmc';
+            return if $drive->{disconnected};
             return
                 if $drive->{interface} eq 'nvme' && ($drive->{detached} || $drive->{'nvme-dock'});
 
@@ -8964,9 +9158,9 @@ sub device_bootorder {
     } elsif ($boot->{order}) {
         my $i = 100; # start at 100 to allow user to insert devices before us with -args
         for my $dev (PVE::Tools::split_list($boot->{order})) {
-            if ($dev =~ m/^nvme\d+$/ && $conf->{$dev}) {
+            if (is_valid_drivename($dev) && $conf->{$dev}) {
                 my $drive = parse_drive($dev, $conf->{$dev});
-                next if $drive && $drive->{detached};
+                next if $drive && ($drive->{disconnected} || $drive->{detached});
             }
             $bootorder->{$dev} = $i++;
         }

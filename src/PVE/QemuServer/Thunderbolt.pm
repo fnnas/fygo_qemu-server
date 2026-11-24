@@ -53,7 +53,7 @@ my $dock_format = {
     },
     disconnected => {
         type => 'boolean',
-        description => 'Reserve an unconnected dock slot when no upstream device is configured.',
+        description => 'Disconnect the dock while keeping its configured upstream port.',
         optional => 1,
         default => 0,
     },
@@ -139,8 +139,6 @@ sub topology {
             return;
         }
         die "$id: an upstream port is required\n" if !defined($port);
-        die "$id: disconnected is only supported without an upstream device\n"
-            if $dock->{disconnected};
         if ($parent) {
             die "$id: Thunderbolt dock '$parent' does not exist\n" if !$docks->{$parent};
             $dock->{root} = $resolve->($parent);
@@ -184,11 +182,13 @@ sub topology {
                 id => $id,
                 serial => $drive->{serial},
                 nvme_properties => nvme_properties($drive),
+                disconnected => $drive->{disconnected},
             };
             next;
         }
         die "$id: Thunderbolt dock '$dock_id' already has an NVMe disk\n" if $dock->{drive_id};
         $dock->{drive_id} = $id;
+        $dock->{drive_disconnected} = $drive->{disconnected};
         $dock->{serial} = uri_unescape($drive->{serial} // $id);
         $dock->{nvme_properties} = nvme_properties($drive);
     }
@@ -200,6 +200,7 @@ sub topology {
         if (defined($port)) {
             my $drive = $dock->{disks}->{$port};
             $dock->{drive_id} = $drive->{id};
+            $dock->{drive_disconnected} = $drive->{disconnected};
             $dock->{serial} = uri_unescape($drive->{serial} // $drive->{id});
             $dock->{nvme_properties} = $drive->{nvme_properties};
         }
@@ -232,15 +233,21 @@ my sub print_nvme_properties {
 }
 
 sub dock_device {
-    my ($id, $dock) = @_;
+    my ($id, $dock, $nvme_hotplug) = @_;
     my $spec = "usb4-device,id=$id,bus=$dock->{root}.0,port=$dock->{port},dock=on"
         . ",downstream-ports=$dock->{downstream_ports}";
     $spec .= ",parent=$dock->{parent}" if $dock->{parent};
+    $spec .= ',x-cable=off' if $dock->{disconnected};
     my $serial = ($dock->{serial} // $id) =~ s/,/,,/gr;
     $spec .= ",serial=$serial";
     if (my $disk = $dock->{drive_id}) {
         $spec .= print_nvme_properties($dock->{nvme_properties} // {});
-        $spec .= ",drive=drive-$disk";
+        if ($nvme_hotplug) {
+            $spec .= ",drive=drive-$disk,x-dock-nvme-hotplug=on";
+            $spec .= ',x-nvme-disconnected=on' if $dock->{drive_disconnected};
+        } elsif (!$dock->{drive_disconnected}) {
+            $spec .= ",drive=drive-$disk";
+        }
     }
     return $spec;
 }
@@ -283,6 +290,7 @@ sub devices {
     return () if !keys %$hosts;
     my @active_docks = grep { $_->{active} } values %$docks;
     my $can_reserve_dock = $dry_run;
+    my $nvme_hotplug = $dry_run;
     if (!$dry_run) {
         my %devices;
         eval {
@@ -320,16 +328,17 @@ sub devices {
             $nvme_properties{$_} = 1 for keys %{ $dock->{nvme_properties} // {} };
             next if !$dock->{downstream_ports};
             for my $disk (values %{ $dock->{disks} // {} }) {
+                next if $disk->{disconnected};
                 $nvme_properties{$_} = 1 for keys %{ $disk->{nvme_properties} };
             }
         }
-        if (keys %nvme_properties) {
+        if (keys(%nvme_properties) || grep { $_->{drive_id} || $_->{disconnected} } @active_docks) {
             my %properties;
             eval {
                 PVE::Tools::run_command(
                     [$binary, '-device', 'usb4-device,help'],
                     timeout => 10,
-                    outfunc => sub { $properties{$1} = 1 if $_[0] =~ /^\s*(nvme-[\w-]+)=</ },
+                    outfunc => sub { $properties{$1} = 1 if $_[0] =~ /^\s*((?:x|nvme)-[\w-]+)=</ },
                     errfunc => sub { },
                 );
             };
@@ -337,6 +346,9 @@ sub devices {
             my @missing = grep { !$properties{$_} } sort keys %nvme_properties;
             die "Thunderbolt NVMe settings require QEMU support for usb4-device: "
                 . join(', ', @missing) . "\n" if @missing;
+            $nvme_hotplug = $properties{'x-dock-nvme-hotplug'};
+            die "Disconnected Thunderbolt docks require QEMU support for usb4-device.x-cable\n"
+                if !$properties{'x-cable'} && grep { $_->{disconnected} } @active_docks;
         }
     }
 
@@ -373,7 +385,8 @@ sub devices {
                 "usb4-tunnel-port,id=$target,bus=pcie.0,addr=0x1f.$function,chassis=$chassis"
                 . ",bus-reserve=32,mem-reserve=32M,usb4-port=$port";
             # Preserve the cold-plug behavior of existing integrated disks.
-            $tunnel .= ',x-force-tunnel=on' if $dock && ($dock->{drive_id} || $model =~ /^tb3-/);
+            $tunnel .= ',x-force-tunnel=on'
+                if $dock && !$dock->{disconnected} && ($dock->{drive_id} || $model =~ /^tb3-/);
             push @devices, '-device', $tunnel;
         }
         push @devices, '-device', $spec;
@@ -382,10 +395,11 @@ sub devices {
     for my $id (@$order) {
         my $dock = $docks->{$id};
         next if !$dock->{active};
-        push @devices, '-device', dock_device($id, $dock);
+        push @devices, '-device', dock_device($id, $dock, $nvme_hotplug);
         next if !$dock->{downstream_ports};
         for my $port (sort keys %{ $dock->{disks} // {} }) {
             my $disk = $dock->{disks}->{$port};
+            next if $disk->{disconnected};
             push @devices, '-device',
                 disk_device(
                     $disk->{id}, $id, $dock->{root}, $port, $disk->{serial}, $disk->{nvme_properties},
