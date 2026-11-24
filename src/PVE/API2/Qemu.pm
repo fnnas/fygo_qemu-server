@@ -1079,7 +1079,7 @@ my $check_vm_modify_config_perm = sub {
             $rpcenv->check_vm_perm($authuser, $vmid, $pool, ['VM.Config.CPU']);
         } elsif ($memoryoptions->{$opt}) {
             $rpcenv->check_vm_perm($authuser, $vmid, $pool, ['VM.Config.Memory']);
-        } elsif ($hwtypeoptions->{$opt}) {
+        } elsif ($hwtypeoptions->{$opt} || $opt =~ /^(?:thunderbolt|tbdock)\d+$/) {
             $rpcenv->check_vm_perm($authuser, $vmid, $pool, ['VM.Config.HWType']);
         } elsif ($generaloptions->{$opt}) {
             $rpcenv->check_vm_perm($authuser, $vmid, $pool, ['VM.Config.Options']);
@@ -2349,13 +2349,18 @@ my $update_vm_api = sub {
             }
         }
 
-        PVE::QemuServer::NVMe::validate_update($conf, $param, \@check_delete);
+        my $unbound_docks = PVE::QemuServer::Thunderbolt::unbind_deleted_controllers(
+            $conf, $param, \@check_delete,
+        );
+        PVE::QemuServer::NVMe::validate_update(
+            $conf, { %$param, %$unbound_docks }, \@check_delete,
+        );
 
-        return $conf;
+        return ($conf, $unbound_docks);
     };
 
     my $updatefn = sub {
-        my $conf = $load_and_check_config->(1);
+        my ($conf, $unbound_docks) = $load_and_check_config->(1);
 
         PVE::Cluster::log_msg('info', $authuser, "update VM $vmid: " . join(' ', @paramarr));
 
@@ -2586,6 +2591,16 @@ my $update_vm_api = sub {
                 PVE::QemuConfig->write_config($vmid, $conf);
             } else {
                 PVE::QemuConfig->add_to_pending_delete($conf, $opt, $force);
+                if ($opt =~ /^thunderbolt[01]$/) {
+                    my $docks = PVE::QemuServer::Thunderbolt::unbind_deleted_controllers(
+                        $conf, $param, [$opt],
+                    );
+                    for my $dock (keys %$docks) {
+                        next if !exists($unbound_docks->{$dock});
+                        $conf->{pending}->{$dock} = $docks->{$dock};
+                        $modified->{$dock} = 1;
+                    }
+                }
                 PVE::QemuConfig->write_config($vmid, $conf);
             }
         }
