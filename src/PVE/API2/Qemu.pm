@@ -1079,7 +1079,10 @@ my $check_vm_modify_config_perm = sub {
             $rpcenv->check_vm_perm($authuser, $vmid, $pool, ['VM.Config.CPU']);
         } elsif ($memoryoptions->{$opt}) {
             $rpcenv->check_vm_perm($authuser, $vmid, $pool, ['VM.Config.Memory']);
-        } elsif ($hwtypeoptions->{$opt} || $opt eq 'battery0' || $opt =~ /^(?:thunderbolt|tbdock)\d+$/) {
+        } elsif (
+            $hwtypeoptions->{$opt} || $opt eq 'battery0' || $opt eq 'ups0'
+            || $opt =~ /^(?:thunderbolt|tbdock)\d+$/
+        ) {
             $rpcenv->check_vm_perm($authuser, $vmid, $pool, ['VM.Config.HWType']);
         } elsif ($generaloptions->{$opt}) {
             $rpcenv->check_vm_perm($authuser, $vmid, $pool, ['VM.Config.Options']);
@@ -1424,6 +1427,7 @@ __PACKAGE__->register_method({
             &$resolve_cdrom_alias($param);
 
             PVE::QemuServer::Battery::validate_config($param);
+            PVE::QemuServer::UPS::parse($param->{ups0});
             PVE::QemuServer::NVMe::topology($param);
 
             &$check_storage_access(
@@ -2354,6 +2358,7 @@ my $update_vm_api = sub {
             $conf, $param, \@check_delete,
         );
         PVE::QemuServer::Battery::validate_update($conf, $param, \@check_delete);
+        PVE::QemuServer::UPS::parse($param->{ups0});
         PVE::QemuServer::NVMe::validate_update(
             $conf, { %$param, %$unbound_docks }, \@check_delete,
         );

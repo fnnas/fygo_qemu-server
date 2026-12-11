@@ -33,6 +33,7 @@ SOURCES=Agent.pm	\
 	RunState.pm	\
 	StateFile.pm	\
 	Thunderbolt.pm	\
+	UPS.pm		\
 	USB.pm		\
 	Virtiofs.pm	\
 	VolumeChain.pm
