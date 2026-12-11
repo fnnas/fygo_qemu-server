@@ -3,6 +3,7 @@ PREFIX=/usr
 PERLDIR=$(PREFIX)/share/perl5
 
 SOURCES=Agent.pm	\
+	Battery.pm	\
 	Blockdev.pm	\
 	BlockJob.pm	\
 	Cfg2Cmd.pm	\

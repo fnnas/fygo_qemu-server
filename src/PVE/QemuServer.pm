@@ -53,6 +53,7 @@ use PVE::QemuConfig;
 use PVE::QemuConfig::NoWrite;
 use PVE::QemuMigrate::Helpers;
 use PVE::QemuServer::Agent qw(get_qga_key parse_guest_agent qga_check_running);
+use PVE::QemuServer::Battery;
 use PVE::QemuServer::Blockdev;
 use PVE::QemuServer::BlockJob;
 use PVE::QemuServer::Cfg2Cmd;
@@ -1010,6 +1011,7 @@ for my $key (keys %{$PVE::QemuServer::Drive::drivedesc_hash}) {
 
 my %thunderbolt_options = PVE::QemuServer::Thunderbolt::config_descriptions();
 $confdesc->{$_} = $thunderbolt_options{$_} for keys %thunderbolt_options;
+$confdesc->{battery0} = PVE::QemuServer::Battery::config_description();
 
 for (my $i = 0; $i < $PVE::QemuServer::USB::MAX_USB_DEVICES; $i++) {
     $confdesc->{"usb$i"} = $PVE::QemuServer::USB::usbdesc;
@@ -3933,6 +3935,9 @@ sub config_to_command {
         },
     );
     push @$devices, @automatic_fdp_devices;
+    if (my $battery = PVE::QemuServer::Battery::validate_config($conf)) {
+        push @$devices, '-device', PVE::QemuServer::Battery::device($battery);
+    }
     my ($tb_hosts, $tb_docks, $tb_order) =
         PVE::QemuServer::Thunderbolt::topology($conf, \%thunderbolt_drives);
     if (keys %$tb_hosts) {
@@ -5388,6 +5393,11 @@ sub vmconfig_hotplug_pending {
                     $arch,
                     $machine_type->(),
                 );
+            } elsif ($opt eq 'battery0') {
+                my $state = PVE::QemuServer::Battery::live_state_update($conf->{$opt}, $value);
+                die "skip\n" if !defined($state);
+                mon_cmd($vmid, 'qom-set',
+                    path => '/machine/peripheral/battery0', property => 'state', value => $state);
             } elsif ($opt =~ /^tbdock\d+$/) {
                 my %next = (%$conf, $opt => $value);
                 my $docks;
