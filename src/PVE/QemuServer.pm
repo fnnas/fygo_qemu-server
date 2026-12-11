@@ -100,6 +100,7 @@ use PVE::QemuServer::RNG qw(parse_rng print_rng_device_commandline print_rng_obj
 use PVE::QemuServer::RunState;
 use PVE::QemuServer::StateFile;
 use PVE::QemuServer::Thunderbolt;
+use PVE::QemuServer::UPS;
 use PVE::QemuServer::USB;
 use PVE::QemuServer::Virtiofs qw(max_virtiofs start_all_virtiofsd);
 use PVE::QemuServer::VolumeChain;
@@ -1012,6 +1013,7 @@ for my $key (keys %{$PVE::QemuServer::Drive::drivedesc_hash}) {
 my %thunderbolt_options = PVE::QemuServer::Thunderbolt::config_descriptions();
 $confdesc->{$_} = $thunderbolt_options{$_} for keys %thunderbolt_options;
 $confdesc->{battery0} = PVE::QemuServer::Battery::config_description();
+$confdesc->{ups0} = PVE::QemuServer::UPS::config_description();
 
 for (my $i = 0; $i < $PVE::QemuServer::USB::MAX_USB_DEVICES; $i++) {
     $confdesc->{"usb$i"} = $PVE::QemuServer::USB::usbdesc;
@@ -3475,6 +3477,9 @@ sub config_to_command {
         $conf, $arch, $machine_version, $force_usbdisk_controller,
     );
     push @$devices, @usbcontrollers if @usbcontrollers;
+    if (my $ups = PVE::QemuServer::UPS::parse($conf->{ups0})) {
+        push @$devices, PVE::QemuServer::UPS::devices($ups, $arch);
+    }
 
     my ($vga, $qxlnum) = get_vga_properties($conf, $arch, $machine_version, $winversion);
 
@@ -5393,11 +5398,14 @@ sub vmconfig_hotplug_pending {
                     $arch,
                     $machine_type->(),
                 );
-            } elsif ($opt eq 'battery0') {
-                my $state = PVE::QemuServer::Battery::live_state_update($conf->{$opt}, $value);
+            } elsif ($opt eq 'battery0' || $opt eq 'ups0') {
+                my $update = $opt eq 'battery0'
+                    ? \&PVE::QemuServer::Battery::live_state_update
+                    : \&PVE::QemuServer::UPS::live_state_update;
+                my $state = $update->($conf->{$opt}, $value);
                 die "skip\n" if !defined($state);
                 mon_cmd($vmid, 'qom-set',
-                    path => '/machine/peripheral/battery0', property => 'state', value => $state);
+                    path => "/machine/peripheral/$opt", property => 'state', value => $state);
             } elsif ($opt =~ /^tbdock\d+$/) {
                 my %next = (%$conf, $opt => $value);
                 my $docks;

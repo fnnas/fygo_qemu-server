@@ -4,6 +4,11 @@ test: test_qmp_client test_snapshot test_cfg_to_cmd test_cfg_to_cmd_aarch64 test
 test: test_thunderbolt
 test: test_disk_disconnect
 test: test_battery
+test: test_ups
+
+.PHONY: test_ups
+test_ups:
+	perl -I../ ./run_ups_tests.pl
 
 .PHONY: test_battery
 test_battery:
