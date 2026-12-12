@@ -1062,6 +1062,15 @@ my sub check_vm_create_dir_perm {
     return 1;
 }
 
+my sub check_thunderbolt_peers {
+    my ($rpcenv, $user, $vmid, $param) = @_;
+    for my $key (grep { /^tbpeer[0-3]$/ } keys %$param) {
+        my $peer = PVE::QemuServer::Thunderbolt::parse_peer($param->{$key});
+        die "$key: cannot connect a Thunderbolt cable to the same VM\n" if $peer->{vmid} == $vmid;
+        $rpcenv->check_vm_perm($user, $peer->{vmid}, undef, ['VM.Config.HWType']);
+    }
+}
+
 my $check_vm_modify_config_perm = sub {
     my ($rpcenv, $authuser, $vmid, $pool, $key_list) = @_;
 
@@ -1081,7 +1090,7 @@ my $check_vm_modify_config_perm = sub {
             $rpcenv->check_vm_perm($authuser, $vmid, $pool, ['VM.Config.Memory']);
         } elsif (
             $hwtypeoptions->{$opt} || $opt eq 'battery0' || $opt eq 'ups0'
-            || $opt =~ /^(?:thunderbolt|tbdock)\d+$/
+            || $opt =~ /^(?:thunderbolt|tbdock|tbpeer)\d+$/
         ) {
             $rpcenv->check_vm_perm($authuser, $vmid, $pool, ['VM.Config.HWType']);
         } elsif ($generaloptions->{$opt}) {
@@ -1427,6 +1436,7 @@ __PACKAGE__->register_method({
             &$resolve_cdrom_alias($param);
 
             PVE::QemuServer::Battery::validate_config($param);
+            check_thunderbolt_peers($rpcenv, $authuser, $vmid, $param);
             PVE::QemuServer::UPS::parse($param->{ups0});
             PVE::QemuServer::NVMe::topology($param);
 
@@ -2358,6 +2368,7 @@ my $update_vm_api = sub {
             $conf, $param, \@check_delete,
         );
         PVE::QemuServer::Battery::validate_update($conf, $param, \@check_delete);
+        check_thunderbolt_peers($rpcenv, $authuser, $vmid, $param);
         PVE::QemuServer::UPS::parse($param->{ups0});
         PVE::QemuServer::NVMe::validate_update(
             $conf, { %$param, %$unbound_docks }, \@check_delete,

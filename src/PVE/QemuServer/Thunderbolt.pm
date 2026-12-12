@@ -71,6 +71,16 @@ my $dock_format = {
     },
 };
 
+my $peer_format = {
+    host => { $dock_format->{host}->%*, optional => 0, description => 'Local controller.' },
+    port => { $dock_format->{port}->%*, optional => 0, maximum => 2, description => 'Local port.' },
+    vmid => { type => 'integer', minimum => 100, maximum => 999999999, description => 'Peer VM ID.' },
+    'remote-host' => { $dock_format->{host}->%*, optional => 0, description => 'Peer controller.' },
+    'remote-port' => { $dock_format->{port}->%*, optional => 0, maximum => 2, description => 'Peer port.' },
+    disconnected => { type => 'boolean', optional => 1, default => 0,
+        description => 'Disconnect this cable while reserving the local port.' },
+};
+
 our $UNBOUND_DOCK = 'disconnected=1';
 
 sub unbind_deleted_controllers {
@@ -92,6 +102,16 @@ sub unbind_deleted_controllers {
 
 sub config_descriptions {
     return (
+        (
+            map { (
+                "tbpeer$_" => {
+                    type => 'string',
+                    format => $peer_format,
+                    optional => 1,
+                    description => 'Thunderbolt network cable endpoint on this node.',
+                },
+            ) } 0 .. 3
+        ),
         (
             map { (
                 "thunderbolt$_" => {
@@ -117,13 +137,15 @@ sub config_descriptions {
 
 sub topology {
     my ($conf, $drives) = @_;
-    my ($hosts, $docks, $ports) = ({}, {}, {});
+    my ($hosts, $docks, $ports, $peers) = ({}, {}, {}, {});
     for my $id (sort keys %$conf) {
         next if !defined($conf->{$id});
         if ($id =~ /^thunderbolt[01]$/) {
             $hosts->{$id} = parse_property_string($host_format, $conf->{$id});
         } elsif ($id =~ /^tbdock[0-3]$/) {
             $docks->{$id} = parse_property_string($dock_format, $conf->{$id});
+        } elsif ($id =~ /^tbpeer[0-3]$/) {
+            $peers->{$id} = parse_property_string($peer_format, $conf->{$id});
         }
     }
     if (keys %$hosts || keys %$docks) {
@@ -182,6 +204,15 @@ sub topology {
     undef $resolve;
     die $err if $err;
 
+    for my $id (sort keys %$peers) {
+        my ($host, $port) = $peers->{$id}->@{qw(host port)};
+        die "$id: missing Thunderbolt controller '$host'\n" if !$hosts->{$host};
+        die "$id: Alpine Ridge has only port 1\n"
+            if $port > 1 && $hosts->{$host}->{model} eq 'tb3-alpine-ridge';
+        die "$id: Thunderbolt port $host/$port is already occupied\n"
+            if $ports->{$host}->{$port}++;
+    }
+
     for my $id (sort keys %$drives) {
         my $drive = $drives->{$id};
         my $dock_id = $drive->{'nvme-dock'} // next;
@@ -217,7 +248,41 @@ sub topology {
             $dock->{nvme_properties} = $drive->{nvme_properties};
         }
     }
-    return ($hosts, $docks, \@ordered);
+    return ($hosts, $docks, \@ordered, $peers);
+}
+
+sub parse_peer {
+    my ($value) = @_;
+    return parse_property_string($peer_format, $value);
+}
+
+sub peer_spec {
+    my ($vmid, $id, $value) = @_;
+    my $peer = parse_property_string($peer_format, $value);
+    my ($host, $port, $remote, $other, $target) =
+        $peer->@{qw(host port vmid remote-host remote-port)};
+    die "$id: cannot connect a Thunderbolt cable to the same VM\n" if $vmid == $remote;
+    return if $peer->{disconnected};
+    my $server = $vmid < $remote;
+    my ($a, $b) = ("$vmid-$host-$port", "$remote-$other-$target");
+    ($a, $b) = ($b, $a) if !$server;
+    return {
+        server => $server,
+        path => "/run/qemu-server/tb-$a-$b.sock",
+        device => "usb4-peer,id=$id,bus=$host.0,port=$port,chardev=char-$id",
+    };
+}
+
+sub peer_devices {
+    my ($vmid, $conf, $peers) = @_;
+    my @args;
+    for my $id (sort keys %$peers) {
+        my $spec = peer_spec($vmid, $id, $conf->{$id}) or next;
+        my $mode = $spec->{server} ? 'server=on,wait=off' : 'reconnect-ms=1000';
+        push @args, '-chardev', "socket,id=char-$id,path=$spec->{path},$mode",
+            '-device', $spec->{device};
+    }
+    return @args;
 }
 
 # These settings belong to the NVMe endpoint, not the USB4 router.
@@ -298,7 +363,7 @@ my sub discrete_controller_switch {
 }
 
 sub devices {
-    my ($hosts, $docks, $order, $binary, $dry_run) = @_;
+    my ($hosts, $docks, $order, $binary, $dry_run, $vmid) = @_;
     return () if !keys %$hosts;
     my @active_docks = grep { $_->{active} } values %$docks;
     my $can_reserve_dock = $dry_run;
@@ -374,6 +439,8 @@ sub devices {
         my $switch_type = $pcie_switch_model{$model};
         my $placement = $switch_type ? "bus=$host-nhi,addr=0" : "bus=pcie.0,addr=$addr";
         my $spec = "usb4-host,id=$host,$placement,ports=$ports";
+        $spec .= sprintf(',uuid=%08x-5442-400%d-8000-564d54420000', $vmid, $index)
+            if defined($vmid);
         $spec .=
             $model =~ /^tb3-/
             ? ",profile=$model,security=none"
