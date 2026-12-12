@@ -3943,7 +3943,7 @@ sub config_to_command {
     if (my $battery = PVE::QemuServer::Battery::validate_config($conf)) {
         push @$devices, '-device', PVE::QemuServer::Battery::device($battery);
     }
-    my ($tb_hosts, $tb_docks, $tb_order) =
+    my ($tb_hosts, $tb_docks, $tb_order, $tb_peers) =
         PVE::QemuServer::Thunderbolt::topology($conf, \%thunderbolt_drives);
     if (keys %$tb_hosts) {
         # Thunderbolt tunnel ports must handle their secondary bus hotplug.
@@ -3955,7 +3955,9 @@ sub config_to_command {
                 $tb_order,
                 $kvm_binary,
                 $dry_run,
+                $vmid,
             );
+        push @$devices, PVE::QemuServer::Thunderbolt::peer_devices($vmid, $conf, $tb_peers);
     }
 
     my $nets_host_mtu =
@@ -4157,7 +4159,7 @@ sub vm_devices_list {
     # qom-list path=/machine/peripheral
     my $resperipheral = mon_cmd($vmid, 'qom-list', path => '/machine/peripheral');
     foreach my $per (@$resperipheral) {
-        if ($per->{name} =~ m/^(?:usb(?:disk|redirdev)?|tbdock|tb-nvme)\d+$/) {
+        if ($per->{name} =~ m/^(?:usb(?:disk|redirdev)?|tbdock|tbpeer|tb-nvme)\d+$/) {
             $devices->{ $per->{name} } = 1;
         }
     }
@@ -4501,6 +4503,37 @@ my sub thunderbolt_check_port {
         die "skip\n" if $port > $ports;
     } else {
         die "skip\n" if !$devices->{"$host-port$port"};
+    }
+}
+
+my sub thunderbolt_peer_remove {
+    my ($vmid, $id) = @_;
+    thunderbolt_device_unplug($vmid, $id);
+    my $chars = mon_cmd($vmid, 'query-chardev');
+    mon_cmd($vmid, 'chardev-remove', id => "char-$id")
+        if grep { $_->{label} eq "char-$id" } @$chars;
+}
+
+my sub thunderbolt_peer_add {
+    my ($vmid, $id, $spec) = @_;
+    my $socket = {
+        addr => { type => 'unix', data => { path => $spec->{path} } },
+        server => $spec->{server} ? JSON::true : JSON::false,
+    };
+    if ($spec->{server}) {
+        $socket->{wait} = JSON::false;
+    } else {
+        $socket->{'reconnect-ms'} = 1000;
+    }
+    mon_cmd($vmid, 'chardev-add', id => "char-$id", backend => { type => 'socket', data => $socket });
+    eval {
+        qemu_deviceadd($vmid, $spec->{device});
+        qemu_deviceaddverify($vmid, $id);
+    };
+    if (my $err = $@) {
+        eval { thunderbolt_peer_remove($vmid, $id) };
+        warn $@ if $@;
+        die $err;
     }
 }
 
@@ -5288,6 +5321,9 @@ sub vmconfig_hotplug_pending {
                     $net->{macaddr},
                     $conf->{name},
                 );
+            } elsif ($opt =~ /^tbpeer\d+$/) {
+                die "skip\n" if !$hotplug_features->{usb};
+                thunderbolt_peer_remove($vmid, $opt);
             } elsif ($opt =~ /^tbdock\d+$/) {
                 # Keep a dock attached while it has any live child devices.
                 my %next = %$conf;
@@ -5406,6 +5442,24 @@ sub vmconfig_hotplug_pending {
                 die "skip\n" if !defined($state);
                 mon_cmd($vmid, 'qom-set',
                     path => "/machine/peripheral/$opt", property => 'state', value => $state);
+            } elsif ($opt =~ /^tbpeer\d+$/) {
+                die "skip\n" if !$hotplug_features->{usb};
+                my %next = (%$conf, $opt => $value);
+                my (undef, undef, undef, $peers) =
+                    eval { PVE::QemuServer::Thunderbolt::topology(\%next, {}) };
+                die "skip\n" if $@;
+                my $peer = $peers->{$opt};
+                my $spec = PVE::QemuServer::Thunderbolt::peer_spec($vmid, $opt, $value);
+                thunderbolt_check_port($vmid, $peer->{host}, undef, $peer->{port}) if $spec;
+                my $old = $conf->{$opt}
+                    ? PVE::QemuServer::Thunderbolt::peer_spec($vmid, $opt, $conf->{$opt}) : undef;
+                thunderbolt_peer_remove($vmid, $opt) if $old;
+                eval { thunderbolt_peer_add($vmid, $opt, $spec) if $spec };
+                if (my $err = $@) {
+                    eval { thunderbolt_peer_add($vmid, $opt, $old) if $old };
+                    warn $@ if $@;
+                    die $err;
+                }
             } elsif ($opt =~ /^tbdock\d+$/) {
                 my %next = (%$conf, $opt => $value);
                 my $docks;
