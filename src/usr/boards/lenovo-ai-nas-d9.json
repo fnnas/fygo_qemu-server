@@ -1,0 +1,81 @@
+{
+  "name": "lenovo-ai-nas-d9",
+  "alias": "lenovo-ai-nas-d9",
+  "revision": 1,
+  "smbios": {
+    "manufacturer": "Lenovo",
+    "product": "AI NAS D9",
+    "version": "V1.0",
+    "sku": ""
+  },
+  "nativeSata": false,
+  "nativeUsb": false,
+  "pcieSlots": [
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+  ],
+  "tablet": {
+    "bus": "xhci",
+    "port": 2
+  },
+  "devices": [
+    {
+      "type": "root-port",
+      "id": "pcie.00.1c.0",
+      "addr": "1c.0",
+      "slot": "net0"
+    },
+    {
+      "type": "root-port",
+      "id": "pcie.00.1c.2",
+      "addr": "1c.2",
+      "slot": "net1"
+    },
+    {
+      "type": "qemu-xhci",
+      "id": "xhci",
+      "addr": "14.0"
+    },
+    {
+      "type": "fnoscheck",
+      "id": "fnoscheck",
+      "bus": "xhci",
+      "port": 1
+    },
+    {
+      "type": "it5570",
+      "id": "it5570",
+      "sio": 46,
+      "mailbox": 0
+    }
+  ],
+  "base": "q35",
+  "version": "11.0",
+  "serial": {
+    "prefix": "TEST",
+    "utcOffset": 480
+  },
+  "bindings": {
+    "reboot-button": {
+      "device": "it5570",
+      "space": "ec",
+      "type": "button",
+      "offset": 80,
+      "mask": 2
+    }
+  }
+}

@@ -74,6 +74,21 @@ is_deeply(
 );
 
 my $filename = '/etc/pve/qemu-server/8006.conf';
+for my $name (sort keys %{PVE::QemuServer::Board::profiles()}) {
+    my $vm = { machine => $name, cpu => 'host', ostype => 'l26' };
+    my $identity = { uuid => 'c267fd3b-025a-4dcc-8c4b-1c90c27c9c8a' };
+    PVE::QemuServer::Board::initialize_serial($vm, $identity, 1797330867);
+    like($identity->{serial}, qr/D\d{14}$/, "$name serial includes seconds");
+    $vm->{smbios1} = PVE::QemuServer::print_smbios1($identity);
+    my $saved = PVE::QemuServer::parse_vm_config(
+        $filename, PVE::QemuServer::write_vm_config($filename, $vm), 1,
+    );
+    my $fields = PVE::QemuServer::parse_smbios1($saved->{smbios1});
+    PVE::QemuServer::Board::initialize_serial($saved, $fields, 1797330967);
+    is_deeply($fields, $identity, "$name SMBIOS survives save and restart");
+    is($saved->{machine}, $name, "$name retains exact variant");
+    is($saved->{cpu}, 'host', "$name preserves CPU model");
+}
 my $raw = "machine: $type,viommu=intel\n\n[PENDING]\nmachine: $type+pve0\n\n"
     . "[snapshot]\nmachine: $type\nsnaptime: 1\n";
 my $parsed = PVE::QemuServer::parse_vm_config($filename, $raw, 1);
@@ -93,9 +108,15 @@ is($roundtrip->{snapshots}->{snapshot}->{machine}, $type, 'snapshot machine surv
         run_command => sub {
             my ($cmd, %opts) = @_;
             $calls++;
-            is_deeply([@$cmd[1, 2]], ['-machine', 'help'], 'probe the installed emulator');
+            if ($cmd->[1] eq '-machine') {
+                like($cmd->[2], qr/^pc-q35-11\.0,.*fygo-gpio-page=/, 'check PC resource properties');
+                return;
+            }
+            is_deeply([@$cmd[1, 2]], ['-device', 'help'], 'probe the installed emulator');
             $opts{outfunc}->('pc-q35-11.0 Standard PC');
-            $opts{outfunc}->("$type AZW ME Pro-6") if $available;
+            for my $model (PVE::QemuServer::Board::required_devices(PVE::QemuServer::Board::profile($conf))) {
+                $opts{outfunc}->(qq{name "$model"}) if $available || $model eq 'it8613e-superio';
+            }
         },
     );
     $api->mock(
@@ -109,7 +130,9 @@ is($roundtrip->{snapshots}->{snapshot}->{machine}, $type, 'snapshot machine surv
     my $machines = PVE::API2::Qemu::Machine->types({ node => 'localhost', arch => 'x86_64' });
     is_deeply(
         [grep { $_->{type} eq 'custom' } @$machines],
-        [{ id => $type, type => 'custom', version => 'azw-me-pro' }],
+        [{ id => $type, type => 'custom', version => $type, profile => {
+            %{PVE::QemuServer::Board::profile($conf)}, expansionSlots => ['1e.0', '1f.0'],
+        } }],
         'node capabilities include the installed custom machine',
     );
     ok(
@@ -139,7 +162,7 @@ for my $index (0 .. 2) {
         {}, $conf, 8006, $disk, 'x86_64', $type,
     );
     like($device, qr/\Q,bus=$buses[$index],addr=0x0\E/, "$id uses its fixed PCIe port");
-    unlike($device, qr/,serial=/, 'machine supplies the topology serial');
+    like($device, qr/,serial=00:/, 'PVE supplies the topology serial');
     $disk->{serial} = 'LAB%2C0';
     like(
         PVE::QemuServer::DriveDevice::print_drivedevice_full(
@@ -152,7 +175,7 @@ for my $index (0 .. 2) {
 eval { PVE::QemuServer::Machine::custom_nvme_pci_address($conf, 3); };
 like(
     $@,
-    qr/supports NVMe controllers nvme0 through nvme2/,
+    qr/supports NVMe controllers nvme0, nvme1, nvme2/,
     'extra controllers cannot leave the fixed topology',
 );
 my $namespace_conf =
@@ -163,9 +186,9 @@ like(
     qr/id=nvme-ctrl-nvme0,.*bus=pcie\.00\.1c\.0/,
     'namespace controller uses fixed port',
 );
-unlike(
+like(
     join(' ', @controllers),
-    qr/,serial=/,
+    qr/,serial=00:/,
     'explicit subsystem preserves automatic platform serial',
 );
 $namespace_conf->{nvme0} .= ',nvme-paths=2';
@@ -306,7 +329,7 @@ for my $case (
         { %$conf, map { ("sata$_" => $volume) } 0 .. 5 },
         { ide2 => 'none,media=cdrom' },
         [],
-        qr/only six shared SATA\/IDE ports/,
+        qr/no free port/,
     ],
     [{ arch => 'aarch64' }, { machine => $type }, [], qr/only supported on x86_64/],
 ) {
@@ -355,7 +378,7 @@ eval {
         { %$conf, map { ("sata$_" => $volume) } 0 .. 5 }, 'ide2',
     );
 };
-like($@, qr/only six shared SATA\/IDE ports/, 'shared port limit is enforced');
+like($@, qr/no free port/, 'shared port limit is enforced');
 
 my $usb_conf = { %$conf, usb0 => 'host=spice', usb13 => 'host=1234:5678' };
 my @usb = PVE::QemuServer::USB::get_usb_controllers($usb_conf, 'x86_64', '11.0');

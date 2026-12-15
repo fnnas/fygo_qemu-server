@@ -1,0 +1,444 @@
+{
+    "name": "teiron-fs4",
+    "alias": "teiron-fs4",
+    "revision": 1,
+    "smbios": {
+        "manufacturer": "Teiron",
+        "product": "FS4",
+        "version": "Gen01",
+        "sku": ""
+    },
+    "nativeSata": false,
+    "nativeUsb": false,
+    "pcieSlots": [
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+    ],
+    "tablet": {
+        "bus": "xhci",
+        "port": 2
+    },
+    "devices": [
+        {
+            "type": "root-port",
+            "id": "pcie.00.1c.0",
+            "addr": "1c.0",
+            "model": "adl-n-pcie-root-port-1c0",
+            "slot": "net0"
+        },
+        {
+            "type": "root-port",
+            "id": "pcie.00.1c.2",
+            "addr": "1c.2",
+            "model": "adl-n-pcie-root-port-1c2",
+            "slot": "net1"
+        },
+        {
+            "type": "root-port",
+            "id": "pcie.00.1d.0",
+            "addr": "1d.0",
+            "model": "adl-n-pcie-root-port-1d0",
+            "slot": "fygoAHCI"
+        },
+        {
+            "type": "root-port",
+            "id": "pcie.00.1d.2",
+            "addr": "1d.2",
+            "model": "adl-n-pcie-root-port-1d2",
+            "slot": "nvme1"
+        },
+        {
+            "type": "root-port",
+            "id": "pcie.00.1d.3",
+            "addr": "1d.3",
+            "model": "adl-n-pcie-root-port-1d3",
+            "slot": "nvme0"
+        },
+        {
+            "type": "pcie-ahci",
+            "id": "fygoAHCI",
+            "bus": "pcie.00.1d.0",
+            "ports": [
+                0,
+                1,
+                2,
+                3
+            ]
+        },
+        {
+            "type": "qemu-xhci",
+            "id": "xhci",
+            "addr": "14.0"
+        },
+        {
+            "type": "fnoscheck",
+            "id": "fnoscheck",
+            "bus": "xhci",
+            "port": 1
+        },
+        {
+            "type": "it8613e-superio",
+            "id": "it8613e",
+            "sio": 46,
+            "hwm": 2608,
+            "options": {
+                "fan2-rpm": 1000,
+                "fan3-rpm": 1200
+            }
+        },
+        {
+            "type": "rtc",
+            "id": "alarm"
+        },
+        {
+            "type": "pm1",
+            "id": "pm1",
+            "addr": 6144
+        },
+        {
+            "id": "reg-fe001020",
+            "type": "gpio",
+            "addr": 4261416992,
+            "size": 1,
+            "mask": 0,
+            "write": 1,
+            "default": 1
+        },
+        {
+            "id": "reg-fd6d0b50",
+            "type": "gpio",
+            "addr": 4251781968,
+            "size": 2,
+            "mask": 2,
+            "write": 0,
+            "default": 2
+        },
+        {
+            "id": "reg-fe001024",
+            "type": "gpio",
+            "addr": 4261416996,
+            "size": 2,
+            "mask": 512,
+            "write": 0,
+            "default": 512
+        },
+        {
+            "id": "reg-fd6e0750",
+            "type": "gpio",
+            "addr": 4251846480,
+            "size": 1,
+            "mask": 0,
+            "write": 1,
+            "default": 0
+        },
+        {
+            "id": "reg-fd6e0760",
+            "type": "gpio",
+            "addr": 4251846496,
+            "size": 1,
+            "mask": 0,
+            "write": 1,
+            "default": 0
+        },
+        {
+            "id": "reg-fd6e0780",
+            "type": "gpio",
+            "addr": 4251846528,
+            "size": 1,
+            "mask": 0,
+            "write": 1,
+            "default": 0
+        },
+        {
+            "id": "reg-fd6d0b20",
+            "type": "gpio",
+            "addr": 4251781920,
+            "size": 1,
+            "mask": 0,
+            "write": 1,
+            "default": 0
+        },
+        {
+            "id": "reg-fd6d0b30",
+            "type": "gpio",
+            "addr": 4251781936,
+            "size": 1,
+            "mask": 0,
+            "write": 1,
+            "default": 0
+        },
+        {
+            "id": "reg-fd6d0b10",
+            "type": "gpio",
+            "addr": 4251781904,
+            "size": 1,
+            "mask": 0,
+            "write": 1,
+            "default": 0
+        },
+        {
+            "id": "reg-fd6d0b40",
+            "type": "gpio",
+            "addr": 4251781952,
+            "size": 1,
+            "mask": 0,
+            "write": 1,
+            "default": 0
+        },
+        {
+            "id": "reg-fd6d0900",
+            "type": "gpio",
+            "addr": 4251781376,
+            "size": 1,
+            "mask": 0,
+            "write": 1,
+            "default": 0
+        },
+        {
+            "id": "reg-fd6d0940",
+            "type": "gpio",
+            "addr": 4251781440,
+            "size": 1,
+            "mask": 0,
+            "write": 1,
+            "default": 0
+        },
+        {
+            "id": "reg-fd6d0960",
+            "type": "gpio",
+            "addr": 4251781472,
+            "size": 1,
+            "mask": 0,
+            "write": 1,
+            "default": 0
+        },
+        {
+            "id": "reg-fd6d0980",
+            "type": "gpio",
+            "addr": 4251781504,
+            "size": 1,
+            "mask": 0,
+            "write": 1,
+            "default": 0
+        },
+        {
+            "id": "reg-fd6d0910",
+            "type": "gpio",
+            "addr": 4251781392,
+            "size": 1,
+            "mask": 0,
+            "write": 1,
+            "default": 0
+        },
+        {
+            "id": "reg-fd6d0950",
+            "type": "gpio",
+            "addr": 4251781456,
+            "size": 1,
+            "mask": 0,
+            "write": 1,
+            "default": 0
+        },
+        {
+            "id": "reg-fd6d0970",
+            "type": "gpio",
+            "addr": 4251781488,
+            "size": 1,
+            "mask": 0,
+            "write": 1,
+            "default": 0
+        },
+        {
+            "id": "reg-fd6d0990",
+            "type": "gpio",
+            "addr": 4251781520,
+            "size": 1,
+            "mask": 0,
+            "write": 1,
+            "default": 0
+        }
+    ],
+    "base": "q35",
+    "version": "11.0",
+    "serial": {
+        "prefix": "TEST",
+        "utcOffset": 480
+    },
+    "bindings": {
+        "cpu-fan": {
+            "type": "fan",
+            "device": "it8613e",
+            "channel": 2,
+            "role": "cpu",
+            "curveBank": 2
+        },
+        "system-fan": {
+            "type": "fan",
+            "device": "it8613e",
+            "channel": 3,
+            "role": "system",
+            "curveBank": 2
+        },
+        "board-temperature": {
+            "type": "temperature",
+            "device": "it8613e",
+            "channel": 2,
+            "min": 0,
+            "max": 127000
+        },
+        "alarm": {
+            "type": "rtc",
+            "device": "alarm"
+        },
+        "beeper": {
+            "type": "beeper",
+            "device": "speaker"
+        },
+        "power-restore": {
+            "type": "power-restore",
+            "space": "mmio",
+            "enabled": 0,
+            "disabled": 1,
+            "device": "reg-fe001020"
+        },
+        "reset-button": {
+            "type": "button",
+            "activeLow": true,
+            "device": "reg-fd6d0b50"
+        },
+        "power-button": {
+            "type": "button",
+            "activeLow": true,
+            "device": "reg-fe001024"
+        },
+        "status-white": {
+            "type": "led",
+            "role": "status",
+            "color": "white",
+            "activeLow": false,
+            "device": "reg-fd6e0750"
+        },
+        "status-blue": {
+            "type": "led",
+            "role": "status",
+            "color": "blue",
+            "activeLow": false,
+            "device": "reg-fd6e0760"
+        },
+        "network-blue": {
+            "type": "led",
+            "role": "network",
+            "color": "blue",
+            "activeLow": false,
+            "device": "reg-fd6e0760"
+        },
+        "power-blue": {
+            "type": "led",
+            "role": "power",
+            "color": "blue",
+            "activeLow": false,
+            "device": "reg-fd6e0780"
+        },
+        "disk-1-power": {
+            "type": "led",
+            "role": "disk-1",
+            "color": "power",
+            "activeLow": false,
+            "device": "reg-fd6d0b20"
+        },
+        "disk-2-power": {
+            "type": "led",
+            "role": "disk-2",
+            "color": "power",
+            "activeLow": false,
+            "device": "reg-fd6d0b30"
+        },
+        "disk-3-power": {
+            "type": "led",
+            "role": "disk-3",
+            "color": "power",
+            "activeLow": false,
+            "device": "reg-fd6d0b10"
+        },
+        "disk-4-power": {
+            "type": "led",
+            "role": "disk-4",
+            "color": "power",
+            "activeLow": false,
+            "device": "reg-fd6d0b40"
+        },
+        "disk-1-white": {
+            "type": "led",
+            "role": "disk-1",
+            "color": "white",
+            "activeLow": false,
+            "device": "reg-fd6d0900"
+        },
+        "disk-2-white": {
+            "type": "led",
+            "role": "disk-2",
+            "color": "white",
+            "activeLow": false,
+            "device": "reg-fd6d0940"
+        },
+        "disk-3-white": {
+            "type": "led",
+            "role": "disk-3",
+            "color": "white",
+            "activeLow": false,
+            "device": "reg-fd6d0960"
+        },
+        "disk-4-white": {
+            "type": "led",
+            "role": "disk-4",
+            "color": "white",
+            "activeLow": false,
+            "device": "reg-fd6d0980"
+        },
+        "disk-1-blue": {
+            "type": "led",
+            "role": "disk-1",
+            "color": "blue",
+            "activeLow": false,
+            "device": "reg-fd6d0910"
+        },
+        "disk-2-blue": {
+            "type": "led",
+            "role": "disk-2",
+            "color": "blue",
+            "activeLow": false,
+            "device": "reg-fd6d0950"
+        },
+        "disk-3-blue": {
+            "type": "led",
+            "role": "disk-3",
+            "color": "blue",
+            "activeLow": false,
+            "device": "reg-fd6d0970"
+        },
+        "disk-4-blue": {
+            "type": "led",
+            "role": "disk-4",
+            "color": "blue",
+            "activeLow": false,
+            "device": "reg-fd6d0990"
+        }
+    },
+    "mmioPages": [
+        4261416960
+    ]
+}

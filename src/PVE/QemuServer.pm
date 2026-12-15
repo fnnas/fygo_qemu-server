@@ -458,6 +458,11 @@ EODESC
         minimum => 1,
         default => 1,
     },
+    coretemp => {
+        optional => 1,
+        type => 'boolean',
+        description => 'Expose CPU temperature sensors on x86. Enabled by default on custom boards.',
+    },
     numa => {
         optional => 1,
         type => 'boolean',
@@ -1013,6 +1018,14 @@ for my $key (keys %{$PVE::QemuServer::Drive::drivedesc_hash}) {
 my %thunderbolt_options = PVE::QemuServer::Thunderbolt::config_descriptions();
 $confdesc->{$_} = $thunderbolt_options{$_} for keys %thunderbolt_options;
 $confdesc->{battery0} = PVE::QemuServer::Battery::config_description();
+for my $field (qw(components superio fnoscheck)) {
+    $confdesc->{$field} = {
+        type => 'string', optional => 1, pattern => '^[A-Za-z0-9+/]+={0,2}$',
+        format_description => 'base64',
+        maxLength => $field eq 'fnoscheck' ? 40960 : 16384,
+        description => "Per-VM $field data (base64).",
+    };
+}
 $confdesc->{ups0} = PVE::QemuServer::UPS::config_description();
 
 for (my $i = 0; $i < $PVE::QemuServer::USB::MAX_USB_DEVICES; $i++) {
@@ -1227,8 +1240,13 @@ sub assert_clipboard_config {
 sub print_tabletdevice_full {
     my ($conf, $arch) = @_;
 
-    return 'usb-tablet,id=tablet,bus=xhci.0,port=2'
-        if PVE::QemuServer::Machine::machine_type_is_custom($conf);
+    if (my $profile = PVE::QemuServer::Board::profile($conf)) {
+        return PVE::QemuServer::Board::resolve({ %$conf, tablet => 1 })->{tablet}
+            if $profile->{tablet};
+        return 'usb-tablet,id=tablet' if $profile->{nativeUsb};
+        return 'usb-tablet,id=tablet,bus=uhci.0,port=1' if $profile->{base} eq 'i440fx';
+        return 'usb-tablet,id=tablet,bus=pve-xhci.0,port=15';
+    }
     my $q35 = PVE::QemuServer::Machine::machine_type_is_q35($conf);
 
     # we use uhci for old VMs because tablet driver was buggy in older qemu
@@ -1384,9 +1402,9 @@ sub print_netdevice_full {
     }
 
     my $pciaddr = print_pci_addr("$netid", $arch);
-    if (PVE::QemuServer::Machine::machine_type_is_custom($conf) && $netid =~ m/^net([01])$/) {
-        my $function = $1 + 2;
-        $pciaddr = ",bus=pcie.00.1c.$function,addr=0x0";
+    if (PVE::QemuServer::Machine::machine_type_is_custom($conf) && $netid =~ m/^net\d+$/) {
+        my $slot = PVE::QemuServer::Board::resolve($conf)->{slots}->{$netid};
+        $pciaddr = ",bus=$slot->[0],addr=0x0" if $slot;
     }
     my $tmpstr = "$device,mac=$net->{macaddr},netdev=$netid$pciaddr,id=$netid";
     if ($net->{queues} && $net->{queues} > 1 && $net->{model} eq 'virtio') {
@@ -1626,7 +1644,10 @@ sub print_vga_device {
         $pciaddr = ''; # ISA and virtio-mmio devices do not have a PCI address.
     } elsif ($q35 && $vgaid eq 'vga') {
         # the first display uses pcie.0 bus on q35 machines
-        $pciaddr = print_pcie_addr($vgaid);
+        my $profile = PVE::QemuServer::Board::profile($conf);
+        $pciaddr = $profile && $profile->{displaySlot}
+            ? sprintf(',bus=pcie.0,addr=0x%x', $profile->{displaySlot})
+            : print_pcie_addr($vgaid);
     } else {
         $pciaddr = print_pci_addr($vgaid, $arch);
     }
@@ -3279,6 +3300,12 @@ sub config_to_command {
 
         # remaining configs stay default
 
+        if ($conf->{components} || PVE::QemuServer::Machine::machine_type_is_custom($conf)) {
+            for my $k (qw(components superio fnoscheck machine arch tablet meta smbios1)) {
+                $newconf->{$k} = $conf->{$k} if defined($conf->{$k});
+            }
+        }
+
         # mark config to prevent writing it out
         PVE::QemuConfig::NoWrite->mark_config($newconf);
 
@@ -3395,14 +3422,17 @@ sub config_to_command {
 
     push @$cmd, '-daemonize';
 
-    if ($conf->{smbios1}) {
-        my $smbios_conf = parse_smbios1($conf->{smbios1});
+    my $board = PVE::QemuServer::Board::resolve($conf);
+    my $defaults_smbios = PVE::QemuServer::Board::smbios_defaults($conf);
+    if ($conf->{smbios1} || %$defaults_smbios) {
+        my $smbios_conf = $conf->{smbios1} ? parse_smbios1($conf->{smbios1}) : {};
         # Do not pass base64 flag to qemu
         my $is_base64 = delete $smbios_conf->{base64};
         my $smbios_string = "";
-        foreach my $key (sort keys %$smbios_conf) {
+        foreach my $key (sort keys %{ { %$defaults_smbios, %$smbios_conf } }) {
             my $value = $smbios_conf->{$key};
-            $value = decode_base64($value) if $is_base64 && $key ne 'uuid';
+            $value = decode_base64($value) if defined($value) && $is_base64 && $key ne 'uuid';
+            $value = $defaults_smbios->{$key} // '' if !defined($value) || $value eq '';
             # qemu accepts any binary data, only commas need escaping by double
             # comma; do this for both branches so a per-field schema relaxation
             # never silently loses comma-safety.
@@ -3430,9 +3460,10 @@ sub config_to_command {
     }
 
     my $custom_machine = PVE::QemuServer::Machine::machine_type_is_custom($conf);
-    if ($custom_machine) {
-        push $machineFlags->@*, 'sata=off', 'usb=off';
-        push @$devices, '-readconfig', '/usr/share/qemu-server/pve-azw-me-pro.cfg';
+    push @$machineFlags, @{$board->{platform}} if $custom_machine;
+    push @$machineFlags, 'coretemp=on' if $board->{coretemp};
+    if ($custom_machine && $q35) {
+        push @$devices, '-readconfig', '/usr/share/qemu-server/pve-fygo.cfg';
     } elsif ($q35) { # tell QEMU to load q35 config early
         # we use different pcie-port hardware for qemu >= 4.0 for passthrough
         if (min_version($machine_version, 4, 0)) {
@@ -3462,11 +3493,13 @@ sub config_to_command {
             $max_scsihw,
             $version_guard,
             $multifunction,
-            $usbdisk_controller,
+            $usbdisk_controller || $board->{bridge},
         )
     ) {
         push @$devices, $bridges->@*;
     }
+
+    PVE::QemuServer::Board::append_devices($board, $vmid, $devices, $machineFlags);
 
     if ($conf->{vmgenid}) {
         push @$devices, '-device', 'vmgenid,guid=' . $conf->{vmgenid};
@@ -3487,6 +3520,7 @@ sub config_to_command {
     my $tablet = $conf->{tablet};
     if (!defined($tablet)) {
         $tablet = $defaults->{tablet};
+        $tablet = 0 if $custom_machine && !$board->{profile}->{tablet} && !$board->{profile}->{nativeUsb};
         $tablet = 0 if $qxlnum; # disable for spice because it is not needed
         $tablet = 0 if $vga->{type} =~ m/^serial\d+$/; # disable if we use serial terminal (no vga card)
     }
@@ -3631,6 +3665,11 @@ sub config_to_command {
                 $gpu_passthrough,
                 $kvmver,
             );
+        my $profile = PVE::QemuServer::Board::profile($conf);
+        if ($profile && defined($profile->{cpuBrand})) {
+            # Change CPUID brand leaves only. Preserve the selected CPU and flags.
+            $cmd->[-1] .= ",model-id=$profile->{cpuBrand}";
+        }
     }
 
     my $virtiofs_enabled = PVE::QemuServer::Virtiofs::virtiofs_enabled($conf);
@@ -3827,8 +3866,8 @@ sub config_to_command {
                 $scsicontroller->{$controller} = 1;
             }
 
-            if ($drive->{interface} eq 'sata' && !$custom_machine) {
-                my $controller = int($drive->{index} / $PVE::QemuServer::Drive::MAX_SATA_DISKS);
+            if ($drive->{interface} eq 'sata' && !$custom_machine && $drive->{index} < $PVE::QemuServer::Drive::AHCI_PORTS) {
+                my $controller = int($drive->{index} / $PVE::QemuServer::Drive::AHCI_PORTS);
                 my $pciaddr = print_pci_addr("ahci$controller", $arch);
                 push @$devices, '-device', "ahci,id=ahci$controller,multifunction=on$pciaddr"
                     if !$ahcicontroller->{$controller};
@@ -3997,8 +4036,8 @@ sub config_to_command {
         my $ivshmem = parse_property_string($ivshmem_fmt, $conf->{ivshmem});
 
         my $bus;
-        if ($custom_machine) {
-            $bus = ',bus=pcie.0,addr=0x2';
+        if ($custom_machine && $q35) {
+            $bus = sprintf(',bus=pcie.0,addr=0x%x', $board->{profile}->{sharedMemorySlot} // 2);
         } elsif ($q35) {
             $bus = print_pcie_addr("ivshmem");
         } else {
@@ -4022,7 +4061,8 @@ sub config_to_command {
 
     push @$machineFlags, 'smm=off' if should_disable_smm($conf, $vga, $machine_type);
 
-    my $machine_type_min = $machine_type;
+    my $machine_type_min = $custom_machine
+        ? "pc-$board->{profile}->{base}-$board->{profile}->{version}" : $machine_type;
     $machine_type_min =~ s/\+pve\d+$//;
     $machine_type_min .= "+pve$required_pve_version";
     push @$machineFlags, "type=${machine_type_min}";
@@ -5285,6 +5325,8 @@ sub vmconfig_hotplug_pending {
         eval {
             if ($opt eq 'hotplug') {
                 die "skip\n"; # mutable settings were handled above
+            } elsif ($opt eq 'superio') {
+                PVE::QemuServer::Board::live_sensors($conf, undef, sub { mon_cmd($vmid, @_) });
             } elsif ($opt eq 'tablet') {
                 die "skip\n" if !$hotplug_features->{usb};
                 if ($defaults->{tablet}) {
@@ -5434,6 +5476,8 @@ sub vmconfig_hotplug_pending {
                     $arch,
                     $machine_type->(),
                 );
+            } elsif ($opt eq 'superio') {
+                PVE::QemuServer::Board::live_sensors($conf, $value, sub { mon_cmd($vmid, @_) });
             } elsif ($opt eq 'battery0' || $opt eq 'ups0') {
                 my $update = $opt eq 'battery0'
                     ? \&PVE::QemuServer::Battery::live_state_update
@@ -5570,7 +5614,7 @@ sub vmconfig_hotplug_pending {
             $has_usb = 1;
             last;
         }
-        if (!$has_usb) {
+        if (!$has_usb && !PVE::QemuServer::USB::needs_tablet_controller($conf)) {
             vm_deviceunplug($vmid, $conf, PVE::QemuServer::USB::xhci_controller_id($conf));
         }
     }
@@ -5920,7 +5964,7 @@ my sub disconnected_disk_identity_options {
     my $interface = $drive->{interface};
     return ('cid') if $interface eq 'emmc' || $interface eq 'sdcard';
     return ('serial', 'vendor', 'product') if $interface eq 'scsi';
-    return ('serial', 'model') if $interface eq 'usbdisk';
+    return ('serial', 'model', 'usb-port') if $interface eq 'usbdisk';
     return ('serial') if $interface ne 'nvme';
 
     if ($drive->{'nvme-dock'}) {
@@ -6178,7 +6222,10 @@ sub vmconfig_update_disk {
         # New VMs reserve this controller at startup. Older running VMs can
         # acquire it live if their PCI bridge is already present.
         my $devices = vm_devices_list($vmid);
-        if (!$devices->{'usbdisk-xhci'}) {
+        my ($bus) = PVE::QemuServer::Board::usb_target($drive);
+        if ($bus ne 'usbdisk-xhci') {
+            die "skip\n" if !$devices->{$bus};
+        } elsif (!$devices->{'usbdisk-xhci'}) {
             die "skip\n" if !$devices->{'pci.4'};
             qemu_deviceadd($vmid, PVE::QemuServer::USB::print_usbdisk_controller($arch));
             qemu_deviceaddverify($vmid, 'usbdisk-xhci');
@@ -6684,7 +6731,12 @@ sub vm_start_nolock {
                 }
             }
 
-            my $exitcode = run_command($cmd, %run_params);
+            my $script = PVE::QemuServer::Board::resolve($conf)->{script};
+            PVE::QemuServer::ScriptDisk::prepare($vmid, $conf) if $script;
+            my $exitcode = eval { run_command($cmd, %run_params) };
+            my $launch_error = $@;
+            unlink PVE::QemuServer::ScriptDisk::path($vmid) if $script && ($launch_error || $exitcode);
+            die $launch_error if $launch_error;
             eval { PVE::QemuServer::Virtiofs::close_sockets(@$virtiofs_sockets); };
             log_warn("closing virtiofs sockets failed - $@") if $@;
             if ($exitcode) {
@@ -7092,7 +7144,7 @@ sub vm_stop_cleanup {
             PVE::Storage::deactivate_volumes($storecfg, $vollist);
         }
 
-        foreach my $ext (qw(mon qmp pid vnc qga)) {
+        foreach my $ext (qw(mon qmp pid vnc qga fnoscheck.img)) {
             unlink "/var/run/qemu-server/${vmid}.$ext";
         }
 

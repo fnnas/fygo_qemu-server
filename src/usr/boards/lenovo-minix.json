@@ -1,0 +1,152 @@
+{
+  "name": "lenovo-minix",
+  "alias": "lenovo-minix",
+  "revision": 1,
+  "smbios": {
+    "manufacturer": "Lecoo",
+    "product": "bellator AI NAS 900",
+    "version": "V1.0",
+    "sku": ""
+  },
+  "nativeSata": false,
+  "nativeUsb": false,
+  "pcieSlots": [
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+  ],
+  "tablet": {
+    "bus": "xhci",
+    "port": 2
+  },
+  "devices": [
+    {
+      "type": "root-port",
+      "id": "pcie.00.1c.0",
+      "addr": "1c.0",
+      "slot": "nvme0",
+      "identity": {
+        "device": 58465,
+        "vendor": 32902
+      }
+    },
+    {
+      "type": "root-port",
+      "id": "pcie.00.1c.1",
+      "addr": "1c.1",
+      "slot": "nvme1",
+      "identity": {
+        "device": 58460,
+        "vendor": 32902
+      }
+    },
+    {
+      "type": "root-port",
+      "id": "pcie.00.1c.2",
+      "addr": "1c.2",
+      "slot": "nvme2",
+      "identity": {
+        "device": 58428,
+        "vendor": 32902
+      }
+    },
+    {
+      "type": "root-port",
+      "id": "pcie.00.1c.3",
+      "addr": "1c.3",
+      "slot": "nvme3",
+      "identity": {
+        "device": 58430,
+        "vendor": 32902
+      }
+    },
+    {
+      "type": "root-port",
+      "id": "pcie.00.1c.4",
+      "addr": "1c.4",
+      "slot": "net0"
+    },
+    {
+      "type": "root-port",
+      "id": "pcie.00.1c.5",
+      "addr": "1c.5",
+      "slot": "net1"
+    },
+    {
+      "type": "qemu-xhci",
+      "id": "xhci",
+      "addr": "14.0"
+    },
+    {
+      "type": "fnoscheck",
+      "id": "fnoscheck",
+      "bus": "xhci",
+      "port": 1
+    },
+    {
+      "type": "rtc",
+      "id": "alarm"
+    },
+    {
+      "type": "pm1",
+      "id": "pm1",
+      "addr": 6144
+    },
+    {
+      "type": "it5570",
+      "id": "it5570",
+      "sio": 46,
+      "mailbox": 1
+    }
+  ],
+  "base": "q35",
+  "version": "11.0",
+  "serial": {
+    "prefix": "TEST",
+    "utcOffset": 480
+  },
+  "bindings": {
+    "alarm": {
+      "type": "rtc",
+      "device": "alarm"
+    },
+    "power-restore": {
+      "device": "it5570",
+      "space": "ec",
+      "type": "power-restore",
+      "offset": 37097,
+      "enabled": 3,
+      "disabled": 2
+    },
+    "cpu-fan": {
+      "device": "it5570",
+      "space": "ec",
+      "type": "fan",
+      "offset": 37107,
+      "property": "fan2-rpm"
+    },
+    "power-led": {
+      "device": "it5570",
+      "space": "ec",
+      "type": "led",
+      "role": "power",
+      "color": "white",
+      "offset": 37124,
+      "enabled": 129,
+      "disabled": 128
+    }
+  }
+}

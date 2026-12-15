@@ -1,0 +1,41 @@
+#!/bin/sh
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mkdir -p /dev/shm /var/run /etc/device_info
+grep -q international /proc/cmdline && echo International >/etc/device_info/edition
+. /modules
+sleep 1
+grep -m1 'model name' /proc/cpuinfo
+for k in sys_vendor product_name product_version product_sku;do echo DMI "$k" "$(cat /sys/class/dmi/id/$k)";done
+list_disks() {
+for p in /sys/block/nvme* /sys/block/sd*;do
+    test -e "$p" || continue
+    path=$(readlink -f "$p")
+    pci=$(echo "$path"|cut -d/ -f5- |sed -E 's@/(ata|nvme).*@@')
+    ctl=/sys/devices/pci0000:00/$pci
+    port=0
+    case "$p" in
+        */sd*) serial=$(tail -c +5 "$p/device/vpd_pg80")
+
+            ata=$(echo "$path"|grep -o '/ata[0-9]*'|cut -c2-)
+            port=$(cat /sys/class/ata_port/$ata/port_no);;
+        *) serial=$(cat "$p/device/serial");;
+    esac
+    echo DISK "${p##*/}" "$serial" "$pci" "$(cat "$ctl/../device")" "$(cat "$ctl/device")" "$port"
+done
+timeout 6 /trim disk
+}
+list_disks
+timeout 6 /probe
+echo BOARD-END
+while read -r action; do
+    case "$action" in
+        topology) list_disks; echo TOPOLOGY-END;;
+        disks) echo HOTPLUG $(ls /sys/block | grep -Ec '^(sd|nvme)');;
+        *) break;;
+    esac
+done
+poweroff -f

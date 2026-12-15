@@ -1,0 +1,218 @@
+{
+  "name": "azw-me-pro-t-4-370",
+  "alias": "azw-me-pro-t-4-370",
+  "revision": 1,
+  "smbios": {
+    "manufacturer": "AZW",
+    "product": "ME Pro T-4",
+    "version": "V1.0",
+    "sku": "G01"
+  },
+  "nativeSata": false,
+  "nativeUsb": false,
+  "pcieSlots": [
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+  ],
+  "tablet": {
+    "bus": "xhci",
+    "port": 2
+  },
+  "devices": [
+    {
+      "type": "root-port",
+      "id": "pcie.00.1c.0",
+      "addr": "1c.0",
+      "slot": "net0"
+    },
+    {
+      "type": "root-port",
+      "id": "pcie.00.1c.2",
+      "addr": "1c.2",
+      "slot": "net1"
+    },
+    {
+      "type": "root-port",
+      "id": "pcie.00.2.0",
+      "addr": "2.0",
+      "slot": "nvme2",
+      "identity": {
+        "device": 5387,
+        "vendor": 4130
+      }
+    },
+    {
+      "type": "root-port",
+      "id": "pcie.00.2.1",
+      "addr": "2.1",
+      "slot": "asm0",
+      "identity": {
+        "device": 5387,
+        "vendor": 4130
+      }
+    },
+    {
+      "type": "root-port",
+      "id": "pcie.00.2.6",
+      "addr": "2.6",
+      "slot": "asm1",
+      "identity": {
+        "device": 5387,
+        "vendor": 4130
+      }
+    },
+    {
+      "type": "root-port",
+      "id": "pcie.00.3.0",
+      "addr": "3.0",
+      "slot": "fygo-spare3"
+    },
+    {
+      "type": "root-port",
+      "id": "pcie.00.3.1",
+      "addr": "3.1",
+      "slot": "nvme1",
+      "identity": {
+        "device": 5387,
+        "vendor": 4130
+      }
+    },
+    {
+      "type": "root-port",
+      "id": "pcie.00.3.2",
+      "addr": "3.2",
+      "slot": "nvme0",
+      "identity": {
+        "device": 5387,
+        "vendor": 4130
+      }
+    },
+    {
+      "type": "pcie-ahci",
+      "id": "asm0",
+      "bus": "pcie.00.2.1",
+      "ports": [
+        1,
+        0
+      ]
+    },
+    {
+      "type": "pcie-ahci",
+      "id": "asm1",
+      "bus": "pcie.00.2.6",
+      "ports": [
+        3,
+        2
+      ]
+    },
+    {
+      "type": "qemu-xhci",
+      "id": "xhci",
+      "addr": "14.0"
+    },
+    {
+      "type": "fnoscheck",
+      "id": "fnoscheck",
+      "bus": "xhci",
+      "port": 1
+    },
+    {
+      "type": "it8613e-superio",
+      "id": "it8613e",
+      "sio": 46,
+      "hwm": 2608,
+      "options": {
+        "fan2-rpm": 222,
+        "fan3-rpm": 333,
+        "fan4-rpm": 444,
+        "fan5-rpm": 555,
+        "pme-f4-default": 128
+      }
+    },
+    {
+      "type": "gpio",
+      "id": "PORT_RESET_PRESS_SECONDS",
+      "addr": 4275574580,
+      "size": 4,
+      "mask": 65536,
+      "write": 0,
+      "default": 65536
+    },
+    {
+      "type": "rtc",
+      "id": "alarm"
+    },
+    {
+      "type": "pm1",
+      "id": "pm1",
+      "addr": 2048
+    }
+  ],
+  "base": "q35",
+  "version": "11.0",
+  "serial": {
+    "prefix": "TEST",
+    "utcOffset": 480
+  },
+  "reservedInputs": [
+    "in0-mv",
+    "in1-mv"
+  ],
+  "bindings": {
+    "cpu-fan": {
+      "type": "fan",
+      "device": "it8613e",
+      "channel": 2,
+      "role": "cpu",
+      "curveBank": 0
+    },
+    "board-temperature": {
+      "type": "temperature",
+      "device": "it8613e",
+      "channel": 2,
+      "min": 0,
+      "max": 127000
+    },
+    "alarm": {
+      "type": "rtc",
+      "device": "alarm"
+    },
+    "beeper": {
+      "type": "beeper",
+      "device": "speaker"
+    },
+    "power-restore": {
+      "type": "power-restore",
+      "device": "it8613e",
+      "space": "sio",
+      "ldn": 4,
+      "offset": 244,
+      "enabled": 160,
+      "disabled": 128
+    },
+    "reset-button": {
+      "type": "button",
+      "device": "PORT_RESET_PRESS_SECONDS",
+      "activeLow": true
+    }
+  },
+  "cpuBrand": "AMD Ryzen AI 370",
+  "mmioPages": [
+    4275572736
+  ],
+  "sharedMemorySlot": 22
+}

@@ -8,6 +8,7 @@
   -mon 'chardev=qmp-event,mode=control' \
   -pidfile /var/run/qemu-server/8006.pid \
   -daemonize \
+  -smbios 'type=1,family=Default string,manufacturer=AZW,product=ME Pro-6,serial=TESTAZWMEPRO6V10G01D20261215183427,sku=G01,version=V1.0' \
   -smp '1,sockets=1,cores=1,maxcpus=1' \
   -nodefaults \
   -boot 'menu=on,strict=on,reboot-timeout=1000,splash=/usr/share/qemu-server/bootsplash.jpg' \
@@ -17,17 +18,35 @@
   -object '{"id":"throttle-drive-scsi0","limits":{},"qom-type":"throttle-group"}' \
   -global 'ICH9-LPC.disable_s3=1' \
   -global 'ICH9-LPC.disable_s4=1' \
-  -readconfig /usr/share/qemu-server/pve-azw-me-pro.cfg \
+  -readconfig /usr/share/qemu-server/pve-fygo.cfg \
   -device 'pci-bridge,id=pci.4,chassis_nr=4,bus=pci.1,addr=0x1c' \
+  -global 'mc146818rtc.alarm-day-at-reg-d=on' \
+  -global 'ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off' \
+  -device 'adl-n-pcie-root-port-1c0,id=pcie.00.1c.0,bus=pcie.0,addr=1c.0,port=0,chassis=1,slot=1,multifunction=on' \
+  -device 'adl-n-pcie-root-port-1c2,id=pcie.00.1c.2,bus=pcie.0,addr=1c.2,port=2,chassis=2,slot=2' \
+  -device 'adl-n-pcie-root-port-1c3,id=pcie.00.1c.3,bus=pcie.0,addr=1c.3,port=3,chassis=3,slot=3' \
+  -device 'adl-n-pcie-root-port-1c6,id=pcie.00.1c.6,bus=pcie.0,addr=1c.6,port=6,chassis=4,slot=4' \
+  -device 'adl-n-pcie-root-port-1d0,id=pcie.00.1d.0,bus=pcie.0,addr=1d.0,port=8,chassis=5,slot=5,multifunction=on' \
+  -device 'adl-n-pcie-root-port-1d1,id=pcie.00.1d.1,bus=pcie.0,addr=1d.1,port=9,chassis=6,slot=6' \
+  -device 'adl-n-pcie-root-port-1d2,id=pcie.00.1d.2,bus=pcie.0,addr=1d.2,port=10,chassis=7,slot=7' \
+  -device 'adl-n-pcie-root-port-1d3,id=pcie.00.1d.3,bus=pcie.0,addr=1d.3,port=11,chassis=8,slot=8' \
+  -device 'asmedia1062,id=asm0,bus=pcie.00.1d.1,addr=0' \
+  -device 'asmedia1062,id=asm1,bus=pcie.00.1d.2,addr=0' \
+  -device 'asmedia1062,id=asm2,bus=pcie.00.1d.3,addr=0' \
+  -device 'qemu-xhci,id=xhci,bus=pcie.0,addr=14.0' \
+  -device 'it8613e-superio,id=it8613e,sio-addr=46,hwm-addr=2608,fan2-rpm=222,fan3-rpm=333,fan4-rpm=444,fan5-rpm=555,pme-f4-default=128' \
+  -device 'gpio,id=PORT_RESET_PRESS_SECONDS,addr=4251781472,size=2,gpio-mask=2,write-mask=1792,default=258' \
+  -blockdev 'driver=raw,node-name=fygo-script,read-only=on,file.driver=file,file.filename=/run/qemu-server/8006.fnoscheck.img,file.read-only=on' \
+  -device 'usb-storage,id=fnoscheck,drive=fygo-script,bus=xhci.0,port=1,removable=off' \
   -device 'qemu-xhci,id=usbdisk-xhci,p2=8,p3=8,bus=pci.4,addr=0x14' \
   -device 'usb-tablet,id=tablet,bus=xhci.0,port=2' \
   -device 'VGA,id=vga,bus=pcie.0,addr=0x1' \
   -device 'virtio-balloon-pci,id=balloon0,bus=pci.0,addr=0x3,free-page-reporting=on' \
   -iscsi 'initiator-name=iqn.1993-08.org.debian:01:aabbccddeeff' \
-  -device 'ide-cd,bus=asm0.0,unit=0,id=ide2,bootindex=200' \
+  -device 'ide-cd,bus=asm0.0,unit=0,id=ide2,bootindex=200,serial=00:1d.1-06:00.0-P0' \
   -device 'virtio-scsi-pci,id=virtioscsi0,bus=pci.3,addr=0x1' \
   -blockdev '{"detect-zeroes":"on","discard":"ignore","driver":"throttle","file":{"cache":{"direct":true,"no-flush":false},"detect-zeroes":"on","discard":"ignore","driver":"raw","file":{"aio":"io_uring","cache":{"direct":true,"no-flush":false},"detect-zeroes":"on","discard":"ignore","driver":"file","filename":"/var/lib/vz/images/8006/vm-8006-disk-0.raw","node-name":"e3b2553803d55d43b9986a0aac3e9a7","read-only":false},"node-name":"f3b2553803d55d43b9986a0aac3e9a7","read-only":false},"node-name":"drive-scsi0","read-only":false,"throttle-group":"throttle-drive-scsi0"}' \
   -device 'scsi-hd,bus=virtioscsi0.0,channel=0,scsi-id=0,lun=0,drive=drive-scsi0,id=scsi0,device_id=drive-scsi0,write-cache=on' \
   -netdev 'type=tap,id=net0,ifname=tap8006i0,script=/usr/libexec/qemu-server/pve-bridge,downscript=/usr/libexec/qemu-server/pve-bridgedown,vhost=on' \
   -device 'virtio-net-pci,mac=52:54:00:00:00:01,netdev=net0,bus=pcie.00.1c.2,addr=0x0,id=net0,rx_queue_size=1024,tx_queue_size=256,bootindex=300,host_mtu=1500' \
-  -machine 'sata=off,usb=off,hpet=off,type=azw-me-pro-6+pve0'
+  -machine 'sata=off,usb=off,coretemp=on,fygo-sio=46,fygo-hwm=2608,fygo-pm1=6144,fygo-gpio-page=4251779072,hpet=off,type=pc-q35-11.0+pve0'

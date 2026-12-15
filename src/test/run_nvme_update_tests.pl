@@ -1088,7 +1088,7 @@ for my $async (0, 1) {
         [
             { machine => 'q35', nvme3 => $owner_volume },
             { machine => 'azw-me-pro-6' },
-            qr/supports NVMe controllers nvme0 through nvme2/,
+            qr/supports NVMe controllers nvme0, nvme1, nvme2/,
         ],
         [
             { machine => 'azw-me-pro-6', nvme0 => $owner_volume },
@@ -1098,7 +1098,7 @@ for my $async (0, 1) {
         [
             { machine => 'azw-me-pro-6', map { ("sata$_" => $owner_volume) } 0 .. 5 },
             { ide2 => 'none,media=cdrom' },
-            qr/only six shared SATA\/IDE ports/,
+            qr/no free port/,
         ],
         [{ arch => 'aarch64' }, { machine => 'azw-me-pro-6' }, qr/only supported on x86_64/],
     ) {

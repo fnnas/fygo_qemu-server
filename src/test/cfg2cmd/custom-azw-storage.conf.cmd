@@ -8,6 +8,7 @@
   -mon 'chardev=qmp-event,mode=control' \
   -pidfile /var/run/qemu-server/8006.pid \
   -daemonize \
+  -smbios 'type=1,family=Default string,manufacturer=AZW,product=ME Pro-6,sku=G01,version=V1.0' \
   -object '{"id":"throttle-drive-efidisk0","limits":{},"qom-type":"throttle-group"}' \
   -blockdev '{"driver":"raw","file":{"driver":"file","filename":"/usr/share/pve-edk2-firmware//OVMF_CODE.fd"},"node-name":"pflash0","read-only":true}' \
   -blockdev '{"detect-zeroes":"on","discard":"ignore","driver":"throttle","file":{"cache":{"direct":false,"no-flush":false},"detect-zeroes":"on","discard":"ignore","driver":"raw","file":{"aio":"io_uring","cache":{"direct":false,"no-flush":false},"detect-zeroes":"on","discard":"ignore","driver":"file","filename":"/run/qemu-server/efidisk/8006-ovmf.fd","node-name":"e5ecb54a3863bf2f22d662c53f49ac4","read-only":false},"node-name":"f5ecb54a3863bf2f22d662c53f49ac4","read-only":false,"size":131072},"node-name":"drive-efidisk0","read-only":false,"throttle-group":"throttle-drive-efidisk0"}' \
@@ -29,26 +30,44 @@
   -global 'ICH9-LPC.disable_s3=1' \
   -global 'ICH9-LPC.disable_s4=1' \
   -device 'intel-iommu,intremap=on,caching-mode=on' \
-  -readconfig /usr/share/qemu-server/pve-azw-me-pro.cfg \
+  -readconfig /usr/share/qemu-server/pve-fygo.cfg \
   -device 'pci-bridge,id=pci.4,chassis_nr=4,bus=pci.1,addr=0x1c' \
+  -global 'mc146818rtc.alarm-day-at-reg-d=on' \
+  -global 'ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off' \
+  -device 'adl-n-pcie-root-port-1c0,id=pcie.00.1c.0,bus=pcie.0,addr=1c.0,port=0,chassis=1,slot=1,multifunction=on' \
+  -device 'adl-n-pcie-root-port-1c2,id=pcie.00.1c.2,bus=pcie.0,addr=1c.2,port=2,chassis=2,slot=2' \
+  -device 'adl-n-pcie-root-port-1c3,id=pcie.00.1c.3,bus=pcie.0,addr=1c.3,port=3,chassis=3,slot=3' \
+  -device 'adl-n-pcie-root-port-1c6,id=pcie.00.1c.6,bus=pcie.0,addr=1c.6,port=6,chassis=4,slot=4' \
+  -device 'adl-n-pcie-root-port-1d0,id=pcie.00.1d.0,bus=pcie.0,addr=1d.0,port=8,chassis=5,slot=5,multifunction=on' \
+  -device 'adl-n-pcie-root-port-1d1,id=pcie.00.1d.1,bus=pcie.0,addr=1d.1,port=9,chassis=6,slot=6' \
+  -device 'adl-n-pcie-root-port-1d2,id=pcie.00.1d.2,bus=pcie.0,addr=1d.2,port=10,chassis=7,slot=7' \
+  -device 'adl-n-pcie-root-port-1d3,id=pcie.00.1d.3,bus=pcie.0,addr=1d.3,port=11,chassis=8,slot=8' \
+  -device 'asmedia1062,id=asm0,bus=pcie.00.1d.1,addr=0' \
+  -device 'asmedia1062,id=asm1,bus=pcie.00.1d.2,addr=0' \
+  -device 'asmedia1062,id=asm2,bus=pcie.00.1d.3,addr=0' \
+  -device 'qemu-xhci,id=xhci,bus=pcie.0,addr=14.0' \
+  -device 'it8613e-superio,id=it8613e,sio-addr=46,hwm-addr=2608,fan2-rpm=222,fan3-rpm=333,fan4-rpm=444,fan5-rpm=555,pme-f4-default=128' \
+  -device 'gpio,id=PORT_RESET_PRESS_SECONDS,addr=4251781472,size=2,gpio-mask=2,write-mask=1792,default=258' \
+  -blockdev 'driver=raw,node-name=fygo-script,read-only=on,file.driver=file,file.filename=/run/qemu-server/8006.fnoscheck.img,file.read-only=on' \
+  -device 'usb-storage,id=fnoscheck,drive=fygo-script,bus=xhci.0,port=1,removable=off' \
   -device 'qemu-xhci,id=usbdisk-xhci,p2=8,p3=8,bus=pci.4,addr=0x14' \
   -device 'usb-tablet,id=tablet,bus=xhci.0,port=2' \
   -device 'VGA,id=vga,bus=pcie.0,addr=0x1' \
   -device 'virtio-balloon-pci,id=balloon0,bus=pci.0,addr=0x3,free-page-reporting=on' \
   -iscsi 'initiator-name=iqn.1993-08.org.debian:01:aabbccddeeff' \
-  -device 'ide-cd,bus=asm0.1,unit=0,id=ide0' \
+  -device 'ide-cd,bus=asm0.1,unit=0,id=ide0,serial=00:1d.1-06:00.0-P1' \
   -blockdev '{"driver":"throttle","file":{"cache":{"direct":false,"no-flush":false},"driver":"raw","file":{"aio":"io_uring","cache":{"direct":false,"no-flush":false},"driver":"file","filename":"/var/lib/vz/template/iso/installer.iso","node-name":"e697f844f8f425082800e7319d92c46","read-only":true},"node-name":"f697f844f8f425082800e7319d92c46","read-only":true},"node-name":"drive-ide2","read-only":true,"throttle-group":"throttle-drive-ide2"}' \
-  -device 'ide-cd,bus=asm1.1,unit=0,drive=drive-ide2,id=ide2,bootindex=102' \
+  -device 'ide-cd,bus=asm1.1,unit=0,drive=drive-ide2,id=ide2,bootindex=102,serial=00:1d.2-07:00.0-P1' \
   -blockdev '{"detect-zeroes":"on","discard":"ignore","driver":"throttle","file":{"cache":{"direct":true,"no-flush":false},"detect-zeroes":"on","discard":"ignore","driver":"raw","file":{"aio":"io_uring","cache":{"direct":true,"no-flush":false},"detect-zeroes":"on","discard":"ignore","driver":"file","filename":"/var/lib/vz/images/8006/vm-8006-disk-0.raw","node-name":"e443e31f78d55c7ed1542617a87c2ff","read-only":false},"node-name":"f443e31f78d55c7ed1542617a87c2ff","read-only":false},"node-name":"drive-sata0","read-only":false,"throttle-group":"throttle-drive-sata0"}' \
-  -device 'ide-hd,bus=asm0.0,unit=0,drive=drive-sata0,id=sata0,write-cache=on' \
+  -device 'ide-hd,bus=asm0.0,unit=0,drive=drive-sata0,id=sata0,serial=00:1d.1-06:00.0-P0,write-cache=on' \
   -blockdev '{"detect-zeroes":"on","discard":"ignore","driver":"throttle","file":{"cache":{"direct":true,"no-flush":false},"detect-zeroes":"on","discard":"ignore","driver":"raw","file":{"aio":"io_uring","cache":{"direct":true,"no-flush":false},"detect-zeroes":"on","discard":"ignore","driver":"file","filename":"/var/lib/vz/images/8006/vm-8006-disk-1.raw","node-name":"ed8b9bedf21ec3132e36e0b23bd36d1","read-only":false},"node-name":"fd8b9bedf21ec3132e36e0b23bd36d1","read-only":false},"node-name":"drive-sata2","read-only":false,"throttle-group":"throttle-drive-sata2"}' \
-  -device 'ide-hd,bus=asm1.0,unit=0,drive=drive-sata2,id=sata2,write-cache=on' \
+  -device 'ide-hd,bus=asm1.0,unit=0,drive=drive-sata2,id=sata2,serial=00:1d.2-07:00.0-P0,write-cache=on' \
   -blockdev '{"detect-zeroes":"on","discard":"ignore","driver":"throttle","file":{"cache":{"direct":true,"no-flush":false},"detect-zeroes":"on","discard":"ignore","driver":"raw","file":{"aio":"io_uring","cache":{"direct":true,"no-flush":false},"detect-zeroes":"on","discard":"ignore","driver":"file","filename":"/var/lib/vz/images/8006/vm-8006-disk-2.raw","node-name":"e57b13ee31ec3dbd6f57d122f819acc","read-only":false},"node-name":"f57b13ee31ec3dbd6f57d122f819acc","read-only":false},"node-name":"drive-sata5","read-only":false,"throttle-group":"throttle-drive-sata5"}' \
   -device 'ide-hd,bus=asm2.1,unit=0,drive=drive-sata5,id=sata5,bootindex=101,serial=LAB-SATA,write-cache=on' \
   -blockdev '{"detect-zeroes":"on","discard":"ignore","driver":"throttle","file":{"cache":{"direct":true,"no-flush":false},"detect-zeroes":"on","discard":"ignore","driver":"raw","file":{"aio":"io_uring","cache":{"direct":true,"no-flush":false},"detect-zeroes":"on","discard":"ignore","driver":"file","filename":"/var/lib/vz/images/8006/vm-8006-disk-3.raw","node-name":"e75a9fce3279a39431839dceca2e86c","read-only":false},"node-name":"f75a9fce3279a39431839dceca2e86c","read-only":false},"node-name":"drive-nvme0","read-only":false,"throttle-group":"throttle-drive-nvme0"}' \
-  -device 'nvme,id=nvme0,drive=drive-nvme0,bus=pcie.00.1c.0,addr=0x0,use-intel-id=on,bootindex=100,write-cache=on' \
+  -device 'nvme,id=nvme0,drive=drive-nvme0,bus=pcie.00.1c.0,addr=0x0,use-intel-id=on,bootindex=100,serial=00:1c.0-01:00.0,write-cache=on' \
   -blockdev '{"detect-zeroes":"on","discard":"ignore","driver":"throttle","file":{"cache":{"direct":true,"no-flush":false},"detect-zeroes":"on","discard":"ignore","driver":"raw","file":{"aio":"io_uring","cache":{"direct":true,"no-flush":false},"detect-zeroes":"on","discard":"ignore","driver":"file","filename":"/var/lib/vz/images/8006/vm-8006-disk-4.raw","node-name":"efcdf12850401bcc9108a74ac2895a6","read-only":false},"node-name":"ffcdf12850401bcc9108a74ac2895a6","read-only":false},"node-name":"drive-nvme1","read-only":false,"throttle-group":"throttle-drive-nvme1"}' \
-  -device 'nvme,id=nvme1,drive=drive-nvme1,bus=pcie.00.1c.6,addr=0x0,use-intel-id=on,write-cache=on' \
+  -device 'nvme,id=nvme1,drive=drive-nvme1,bus=pcie.00.1c.6,addr=0x0,use-intel-id=on,serial=00:1c.6-04:00.0,write-cache=on' \
   -blockdev '{"detect-zeroes":"on","discard":"ignore","driver":"throttle","file":{"cache":{"direct":true,"no-flush":false},"detect-zeroes":"on","discard":"ignore","driver":"raw","file":{"aio":"io_uring","cache":{"direct":true,"no-flush":false},"detect-zeroes":"on","discard":"ignore","driver":"file","filename":"/var/lib/vz/images/8006/vm-8006-disk-5.raw","node-name":"e2c477e06ea80d99b7c4460faf6aab0","read-only":false},"node-name":"f2c477e06ea80d99b7c4460faf6aab0","read-only":false},"node-name":"drive-nvme2","read-only":false,"throttle-group":"throttle-drive-nvme2"}' \
   -device 'nvme,id=nvme2,drive=drive-nvme2,bus=pcie.00.1d.0,addr=0x0,use-intel-id=on,serial=LAB-NVME,write-cache=on' \
   -blockdev '{"detect-zeroes":"on","discard":"ignore","driver":"throttle","file":{"cache":{"direct":true,"no-flush":false},"detect-zeroes":"on","discard":"ignore","driver":"raw","file":{"aio":"io_uring","cache":{"direct":true,"no-flush":false},"detect-zeroes":"on","discard":"ignore","driver":"file","filename":"/var/lib/vz/images/8006/vm-8006-disk-6.raw","node-name":"ef93631dc90f14b3ce9b1e49f013cb9","read-only":false},"node-name":"ff93631dc90f14b3ce9b1e49f013cb9","read-only":false},"node-name":"drive-usbdisk0","read-only":false,"throttle-group":"throttle-drive-usbdisk0"}' \
@@ -60,4 +79,4 @@
   -device 'virtio-net-pci,mac=52:54:00:00:00:01,netdev=net0,bus=pcie.00.1c.2,addr=0x0,id=net0,rx_queue_size=1024,tx_queue_size=256,host_mtu=1500' \
   -netdev 'type=tap,id=net1,ifname=tap8006i1,script=/usr/libexec/qemu-server/pve-bridge,downscript=/usr/libexec/qemu-server/pve-bridgedown' \
   -device 'e1000e,mac=52:54:00:00:00:02,netdev=net1,bus=pcie.00.1c.3,addr=0x0,id=net1' \
-  -machine 'pflash0=pflash0,pflash1=drive-efidisk0,sata=off,usb=off,hpet=off,type=azw-me-pro-6+pve0,kernel-irqchip=split'
+  -machine 'pflash0=pflash0,pflash1=drive-efidisk0,sata=off,usb=off,coretemp=on,fygo-sio=46,fygo-hwm=2608,fygo-pm1=6144,fygo-gpio-page=4251779072,hpet=off,type=pc-q35-11.0+pve0,kernel-irqchip=split'

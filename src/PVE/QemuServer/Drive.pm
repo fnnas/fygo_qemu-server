@@ -159,7 +159,8 @@ sub get_path_and_format {
 my $MAX_IDE_DISKS = 4;
 our $MAX_SCSI_DISKS = 31;
 my $MAX_VIRTIO_DISKS = 16;
-our $MAX_SATA_DISKS = 6;
+our $MAX_SATA_DISKS = 30;
+our $AHCI_PORTS = 6;
 my $MAX_NVME_DISKS = 16;
 our $MAX_USB_DISKS = 8;
 our $MAX_EMMC_DISKS = 4;
@@ -522,6 +523,12 @@ my $nvmedesc = {
 PVE::JSONSchema::register_standard_option("pve-qm-nvme", $nvmedesc);
 
 my %usbdisk_sub_fmt = (
+    'usb-port' => {
+        type => 'string', optional => 1,
+        pattern => '^[a-zA-Z][a-zA-Z0-9_-]{0,35}:[1-8]$',
+        format_description => 'controller:port',
+        description => 'Physical xHCI port. Defaults to the matching port of usbdisk-xhci.',
+    },
     model => {
         type => 'string',
         format => 'urlencoded',

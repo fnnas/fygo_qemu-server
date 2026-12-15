@@ -1,0 +1,196 @@
+{
+  "name": "azw-me-mini-v1-0",
+  "alias": "azw-me-mini-v1-0",
+  "revision": 1,
+  "smbios": {
+    "manufacturer": "AZW",
+    "product": "ME mini",
+    "version": "V1.0",
+    "sku": "G01"
+  },
+  "nativeSata": false,
+  "nativeUsb": false,
+  "pcieSlots": [
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+  ],
+  "tablet": {
+    "bus": "xhci",
+    "port": 2
+  },
+  "devices": [
+    {
+      "type": "root-port",
+      "id": "pcie.00.1c.0",
+      "addr": "1c.0",
+      "slot": "asm0",
+      "identity": {
+        "device": 21689,
+        "vendor": 32902
+      }
+    },
+    {
+      "type": "root-port",
+      "id": "pcie.00.1c.1",
+      "addr": "1c.1",
+      "slot": "net0"
+    },
+    {
+      "type": "root-port",
+      "id": "pcie.00.1c.2",
+      "addr": "1c.2",
+      "slot": "nvme0",
+      "identity": {
+        "device": 21690,
+        "vendor": 32902
+      }
+    },
+    {
+      "type": "root-port",
+      "id": "pcie.00.1c.3",
+      "addr": "1c.3",
+      "slot": "nvme1",
+      "identity": {
+        "device": 21691,
+        "vendor": 32902
+      }
+    },
+    {
+      "type": "root-port",
+      "id": "pcie.00.1c.4",
+      "addr": "1c.4",
+      "slot": "net1"
+    },
+    {
+      "type": "root-port",
+      "id": "pcie.00.1c.6",
+      "addr": "1c.6",
+      "slot": "nvme2",
+      "identity": {
+        "device": 21694,
+        "vendor": 32902
+      }
+    },
+    {
+      "type": "root-port",
+      "id": "pcie.00.1d.0",
+      "addr": "1d.0",
+      "slot": "nvme3",
+      "identity": {
+        "device": 21680,
+        "vendor": 32902
+      }
+    },
+    {
+      "type": "root-port",
+      "id": "pcie.00.1d.2",
+      "addr": "1d.2",
+      "slot": "nvme4",
+      "identity": {
+        "device": 21682,
+        "vendor": 32902
+      }
+    },
+    {
+      "type": "root-port",
+      "id": "pcie.00.1d.3",
+      "addr": "1d.3",
+      "slot": "nvme5",
+      "identity": {
+        "device": 21683,
+        "vendor": 32902
+      }
+    },
+    {
+      "type": "pcie-ahci",
+      "id": "asm0",
+      "bus": "pcie.00.1c.0",
+      "ports": [
+        0
+      ],
+      "identity": {
+        "device": 21715,
+        "vendor": 32902
+      }
+    },
+    {
+      "type": "qemu-xhci",
+      "id": "xhci",
+      "addr": "14.0"
+    },
+    {
+      "type": "fnoscheck",
+      "id": "fnoscheck",
+      "bus": "xhci",
+      "port": 1
+    },
+    {
+      "type": "it8613e-superio",
+      "id": "it8613e",
+      "sio": 46,
+      "hwm": 2608,
+      "options": {
+        "fan2-rpm": 222,
+        "fan3-rpm": 333,
+        "fan4-rpm": 444,
+        "fan5-rpm": 555,
+        "pme-f4-default": 128
+      }
+    },
+    {
+      "type": "rtc",
+      "id": "alarm"
+    },
+    {
+      "type": "pm1",
+      "id": "pm1",
+      "addr": 6144
+    }
+  ],
+  "base": "q35",
+  "version": "11.0",
+  "serial": {
+    "prefix": "TEST",
+    "utcOffset": 480
+  },
+  "reservedInputs": [
+    "in0-mv",
+    "in1-mv"
+  ],
+  "bindings": {
+    "cpu-fan": {
+      "type": "fan",
+      "device": "it8613e",
+      "channel": 2,
+      "role": "cpu",
+      "curveBank": 0
+    },
+    "alarm": {
+      "type": "rtc",
+      "device": "alarm"
+    },
+    "power-restore": {
+      "type": "power-restore",
+      "device": "it8613e",
+      "space": "sio",
+      "ldn": 4,
+      "offset": 244,
+      "enabled": 160,
+      "disabled": 128
+    }
+  }
+}

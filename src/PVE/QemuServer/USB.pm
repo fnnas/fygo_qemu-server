@@ -192,7 +192,7 @@ sub get_usb_controllers {
     if ($arch eq 'aarch64') {
         $pciaddr = print_pci_addr('ehci', $arch);
         push @$devices, '-device', "usb-ehci,id=ehci$pciaddr";
-    } elsif (!$is_q35) {
+    } elsif (!$is_q35 && !(PVE::QemuServer::Board::profile($conf) // {})->{nativeUsb}) {
         $pciaddr = print_pci_addr("piix3", $arch);
         push @$devices, '-device', "piix3-usb-uhci,id=uhci$pciaddr.0x2";
     }
@@ -214,7 +214,8 @@ sub get_usb_controllers {
     }
 
     $pciaddr = print_pci_addr("xhci", $arch);
-    if ($use_qemu_xhci && $any_usb) {
+    my $tablet_bus = needs_tablet_controller($conf);
+    if ($use_qemu_xhci && ($any_usb || $tablet_bus)) {
         push @$devices, '-device', print_qemu_xhci_controller($pciaddr, xhci_controller_id($conf));
     } elsif ($use_usb3) {
         push @$devices, '-device', "nec-usb-xhci,id=xhci$pciaddr";
@@ -226,6 +227,12 @@ sub get_usb_controllers {
     }
 
     return @$devices;
+}
+
+sub needs_tablet_controller {
+    my ($conf) = @_;
+    my $profile = PVE::QemuServer::Board::profile($conf);
+    return $profile && $profile->{base} eq 'q35' && !$profile->{tablet} && !$profile->{nativeUsb};
 }
 
 sub get_usb_devices {

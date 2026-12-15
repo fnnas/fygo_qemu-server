@@ -3,6 +3,10 @@ PREFIX=/usr
 PERLDIR=$(PREFIX)/share/perl5
 
 SOURCES=Agent.pm	\
+	Hardware.pm	\
+	BoardChip.pm	\
+	Board.pm	\
+	ScriptDisk.pm	\
 	Battery.pm	\
 	Blockdev.pm	\
 	BlockJob.pm	\

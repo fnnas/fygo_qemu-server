@@ -40,6 +40,7 @@ use PVE::QemuServer::SDCard;
 use PVE::QemuServer::NVMe;
 use PVE::QemuServer::Helpers;
 use PVE::QemuServer::ImportDisk;
+use PVE::QemuServer::Hardware;
 use PVE::QemuServer::Monitor qw(mon_cmd vm_qmp_peer);
 use PVE::QemuServer::Machine;
 use PVE::QemuServer::Memory qw(get_current_memory);
@@ -857,6 +858,7 @@ my $cpuoptions = {
     'cpulimit' => 1,
     'cpuunits' => 1,
     'numa' => 1,
+    'coretemp' => 1,
     'smp' => 1,
     'sockets' => 1,
     'vcpus' => 1,
@@ -1089,7 +1091,7 @@ my $check_vm_modify_config_perm = sub {
         } elsif ($memoryoptions->{$opt}) {
             $rpcenv->check_vm_perm($authuser, $vmid, $pool, ['VM.Config.Memory']);
         } elsif (
-            $hwtypeoptions->{$opt} || $opt eq 'battery0' || $opt eq 'ups0'
+            $hwtypeoptions->{$opt} || $opt =~ /^(?:components|fnoscheck|superio)$/ || $opt eq 'battery0' || $opt eq 'ups0'
             || $opt =~ /^(?:thunderbolt|tbdock|tbpeer)\d+$/
         ) {
             $rpcenv->check_vm_perm($authuser, $vmid, $pool, ['VM.Config.HWType']);
@@ -1617,6 +1619,11 @@ __PACKAGE__->register_method({
                         $conf->{vmgenid} = PVE::QemuServer::generate_uuid();
                     }
 
+                    my $identity = PVE::QemuServer::parse_smbios1($conf->{smbios1});
+                    if (PVE::QemuServer::Board::initialize_serial($conf, $identity)) {
+                        $conf->{smbios1} = PVE::QemuServer::print_smbios1($identity);
+                    }
+
                     # always pin Windows' machine version on create, they get confused too easily
                     my $machine_string = PVE::QemuServer::Machine::check_and_pin_machine_string(
                         $conf->{machine}, $conf->{ostype}, $arch,
@@ -1764,6 +1771,9 @@ __PACKAGE__->register_method({
             { subdir => 'rrd' },
             { subdir => 'rrddata' },
             { subdir => 'monitor' },
+            { subdir => 'gpio' },
+            { subdir => 'hardware' },
+            { subdir => 'fnoscheck-default' },
             { subdir => 'agent' },
             { subdir => 'snapshot' },
             { subdir => 'spiceproxy' },
@@ -6343,6 +6353,124 @@ __PACKAGE__->register_method({
         };
 
         return $rpcenv->fork_worker('qmigrate', $source_vmid, $authuser, $worker);
+    },
+});
+
+__PACKAGE__->register_method({
+    name => 'fnoscheck_default',
+    path => '{vmid}/fnoscheck-default',
+    method => 'GET',
+    protected => 1,
+    proxyto => 'node',
+    description => 'Read the default script for the board USB disk editor.',
+    permissions => { check => ['perm', '/vms/{vmid}', ['VM.Config.HWType']] },
+    parameters => {
+        additionalProperties => 0,
+        properties => {
+            node => get_standard_option('pve-node'),
+            vmid => get_standard_option('pve-vmid'),
+        },
+    },
+    returns => { type => 'string' },
+    code => sub {
+        my ($param) = @_;
+        PVE::QemuConfig->load_config($param->{vmid});
+        return PVE::QemuServer::ScriptDisk::default_script();
+    },
+});
+
+# Keep the hardware API bound to the live configuration. Pending topology
+# changes take effect only when the corresponding devices have been created.
+for my $route (
+    ['index', 'GET', '', 'Read running state and available simulated components.'],
+    ['capabilities', 'GET', 'capabilities', 'List simulated hardware controls.'],
+    ['status', 'GET', 'status', 'Read simulated hardware state.'],
+    ['events', 'GET', 'events', 'Read a page of hardware events.'],
+    ['get', 'GET', 'components/{id}', 'Read one hardware component.'],
+    ['set', 'PUT', 'components/{id}', 'Set a temporary hardware input.'],
+    ['action', 'POST', 'components/{id}/action', 'Operate a button or restore startup inputs.'],
+) {
+    my ($op, $method, $suffix, $desc) = @$route;
+    my $write = $method ne 'GET';
+    my $priv = $write ? 'VM.Config.HWType' : 'VM.Audit';
+    my $properties = {
+        node => get_standard_option('pve-node'),
+        vmid => get_standard_option('pve-vmid'),
+    };
+    if ($suffix =~ /\{id\}/) {
+        $properties->{id} = { type => 'string', maxLength => 64, description => 'Component ID.' };
+    }
+    if ($op eq 'events') {
+        $properties->{after} = { type => 'integer', minimum => 0, optional => 1, description => 'Sequence cursor.' };
+        $properties->{limit} = { type => 'integer', minimum => 1, maximum => 500, optional => 1, description => 'Page size.' };
+        for my $field (qw(device kind)) {
+            $properties->{$field} = { type => 'string', maxLength => 64, optional => 1, description => "Filter by $field." };
+        }
+    } elsif ($op eq 'set') {
+        $properties->{value} = { type => 'integer', description => 'Input in the advertised unit.' };
+    } elsif ($op eq 'action') {
+        $properties->{action} = { type => 'string', enum => [qw(press release pulse restore)], description => 'Hardware action.' };
+        $properties->{duration} = { type => 'integer', minimum => 1, maximum => 4294967295,
+            optional => 1, description => 'Pulse length in virtual seconds.' };
+    }
+    __PACKAGE__->register_method({
+        name => "hardware_$op",
+        path => "{vmid}/hardware" . ($suffix ? "/$suffix" : ""),
+        method => $method,
+        protected => 1,
+        proxyto => 'node',
+        description => $desc,
+        permissions => { check => ['perm', '/vms/{vmid}', [$priv]] },
+        parameters => { additionalProperties => 0, properties => $properties },
+        returns => $write ? { type => 'null' } : { type => 'object', additionalProperties => 1 },
+        code => sub {
+            my ($param) = @_;
+            my $vmid = $param->{vmid};
+            my $run = sub {
+                my $conf = PVE::QemuConfig->load_config($vmid);
+                PVE::QemuConfig->check_lock($conf) if $write;
+                my $running = PVE::QemuServer::check_running($vmid);
+                die "VM $vmid is not running\n" unless $running || $op eq 'capabilities' || $op eq 'index';
+                my $qmp = $running ? sub { mon_cmd($vmid, @_) } : undef;
+                return PVE::QemuServer::Hardware::request($conf, $op, $param, $qmp);
+            };
+            return $write ? PVE::QemuConfig->lock_config($vmid, $run) : $run->();
+        },
+    });
+}
+
+__PACKAGE__->register_method({
+    name => 'gpio',
+    path => '{vmid}/gpio',
+    method => 'POST',
+    protected => 1,
+    proxyto => 'node',
+    description => 'Set a configured GPIO input on a running virtual machine.',
+    permissions => { check => ['perm', '/vms/{vmid}', ['VM.Config.HWType']] },
+    parameters => {
+        additionalProperties => 0,
+        properties => {
+            node => get_standard_option('pve-node'),
+            vmid => get_standard_option('pve-vmid'),
+            id => { type => 'string', maxLength => 64, description => 'Configured GPIO device ID.' },
+            value => { type => 'integer', minimum => 0, maximum => 4294967295,
+                description => 'Register value. Only GPIO mask bits are updated.' },
+            duration => { type => 'integer', minimum => 1, maximum => 4294967295,
+                optional => 1, description => 'Restore the default after this many virtual seconds.' },
+        },
+    },
+    returns => { type => 'null' },
+    code => sub {
+        my ($param) = @_;
+        my $vmid = $param->{vmid};
+        PVE::QemuConfig->lock_config($vmid, sub {
+            my $conf = PVE::QemuConfig->load_config($vmid);
+            PVE::QemuConfig->check_lock($conf);
+            die "VM $vmid is not running\n" if !PVE::QemuServer::check_running($vmid);
+            my $args = PVE::QemuServer::Board::gpio_command($conf, @$param{qw(id value duration)});
+            mon_cmd($vmid, 'gpio', %$args);
+        });
+        return undef;
     },
 });
 
