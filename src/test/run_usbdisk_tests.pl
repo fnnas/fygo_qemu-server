@@ -854,4 +854,7 @@ for my $machine ('pc-i440fx-9.2', 'pc-i440fx-11.1') {
     }
 }
 
+my $wired = parse_drive('usbdisk0', 'local:vm-8006-disk-0,usb-port=xhci:3');
+like(print_drivedevice_full({}, {}, 8006, $wired, 'x86_64', 'pc-q35-11.0'),
+    qr/bus=xhci\.0,port=3/, 'explicit xHCI and port used for device_add');
 done_testing();

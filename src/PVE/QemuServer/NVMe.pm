@@ -93,7 +93,7 @@ sub option_schema {
         [
             'nvme-slot',
             0,
-            2,
+            15,
             'Fixed controller slot on a custom machine. Defaults to the controller disk index; ignored on other machines.',
         ],
         ['nvme-paths', 1, 8, 'Number of controller paths to the same subsystem.'],
@@ -717,7 +717,7 @@ sub controller_devices {
         # per-function defaults differ, so use the first path's topology serial.
         my $slot = $owner->{'nvme-slot'} // $owner->{index};
         $serial //= PVE::QemuServer::Machine::custom_nvme_serial($conf, $slot)
-            if $paths > 1;
+            if $custom;
         for my $path (0 .. $paths - 1) {
             my $id = "nvme-ctrl-$owner_id" . ($path ? "-path$path" : '');
             my $pciaddr = print_pci_addr($owner_id, $arch);

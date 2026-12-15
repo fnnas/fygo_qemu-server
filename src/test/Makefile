@@ -82,8 +82,10 @@ test_sdcard: run_sdcard_tests.pl run_sdcard_lifecycle_tests.pl
 	perl -I../ ./run_sdcard_tests.pl
 	perl -I../ ./run_sdcard_lifecycle_tests.pl
 
-test_custom_machine: run_custom_machine_tests.pl
+test_custom_machine: run_custom_machine_tests.pl run_board_probe_tests.pl
 	perl -I../ ./run_custom_machine_tests.pl
+	perl -I../ ./run_board_tests.pl
+	perl -T -I../ ./run_board_probe_tests.pl
 
 test_vfio_display: run_vfio_display_tests.pl
 	perl -I../ ./run_vfio_display_tests.pl

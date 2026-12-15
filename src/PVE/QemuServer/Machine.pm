@@ -10,9 +10,9 @@ use PVE::JSONSchema qw(get_standard_option parse_property_string print_property_
 use PVE::Tools ();
 
 # These are concrete, versioned platforms, not aliases for the newest Q35.
-my $custom_machines = {
-    'azw-me-pro-6' => { name => 'azw-me-pro', base => 'q35', version => '11.0' },
-};
+use PVE::QemuServer::Board;
+my $custom_machines = PVE::QemuServer::Board::profiles();
+my $board_pattern = join('|', sort keys %$custom_machines);
 
 sub custom_machine_info {
     my ($type) = @_;
@@ -31,32 +31,88 @@ sub installed_custom_machines {
     my ($arch) = @_;
     return [] if $arch ne 'x86_64';
 
-    my @machines;
-    PVE::Tools::run_command(
-        [PVE::QemuServer::Helpers::get_command_for_arch($arch), '-machine', 'help'],
-        timeout => 10,
-        outfunc => sub {
-            my ($id) = $_[0] =~ m/^(\S+)\s/;
-            return if !defined($id) || !$custom_machines->{$id};
-            push @machines,
-                { id => $id, type => 'custom', version => $custom_machines->{$id}->{name} };
-        },
-    );
-    return \@machines;
+    my %available;
+    eval {
+        PVE::Tools::run_command(
+            [PVE::QemuServer::Helpers::get_command_for_arch($arch), '-device', 'help'],
+            timeout => 10,
+            outfunc => sub { $available{$1} = 1 if $_[0] =~ /^\s*name "([^"]+)"/ },
+        );
+    };
+    return [] if $@;
+    my @installed = grep {
+        my $profile = $custom_machines->{$_};
+        !grep { !$available{$_} } PVE::QemuServer::Board::required_devices($profile)
+    } sort keys %$custom_machines;
+    # Device models can also be present on builds without PC resource properties.
+    # Probe each distinct set once, without disks, firmware execution or networking.
+    my %probes;
+    my %properties;
+    my $supports_properties = sub {
+        my ($profile) = @_;
+        for my $d (@{$profile->{devices}}) {
+            my $model = $d->{type};
+            $model = 'pcie-root-port' if $model eq 'root-port';
+            my %required;
+            if ($d->{identity}) {
+                %required = ('board-device' => 'uint16', 'board-vendor' => 'uint16',
+                    'board-revision' => 'uint8');
+            }
+            $required{'gpio-addr'} = 'uint16' if $d->{gpioData};
+            $required{addr} = 'uint64' if $model eq 'gpio' && $d->{addr} > 0xffffffff;
+            next if !%required;
+            # pveproxy runs with perl -T. Capture only a single QEMU device name.
+            ($model) = $model =~ /\A([a-zA-Z0-9][a-zA-Z0-9._-]*)\z/;
+            return 0 if !defined($model);
+            if (!$properties{$model}) {
+                my %types;
+                eval {
+                    PVE::Tools::run_command(
+                        [PVE::QemuServer::Helpers::get_command_for_arch($arch),
+                            '-device', "$model,help"],
+                        timeout => 5,
+                        outfunc => sub { $types{$1} = $2 if $_[0] =~ /^\s*([\w-]+)=<(\w+)>/ },
+                    );
+                };
+                $properties{$model} = $@ ? {} : \%types;
+            }
+            return 0 if grep { ($properties{$model}->{$_} // '') ne $required{$_} } keys %required;
+        }
+        return 1;
+    };
+    @installed = grep {
+        my $profile = $custom_machines->{$_};
+        my $board = PVE::QemuServer::Board::resolve({ machine => $_ });
+        # Only pass the board's known PC options to exec under -T.
+        my $spec = join(',', "pc-$profile->{base}-$profile->{version}",
+            @{$board->{platform}}, @{$board->{flags}});
+        my ($machine) = $spec =~ m{\A(
+            pc-(?:q35|i440fx)-[0-9]+\.[0-9]+
+            (?:,(?:sata|usb)=(?:on|off))*
+            (?:,fygo-(?:sio|hwm|pm1|gpio-page[0-9]*)=[0-9]+)*
+        )\z}x;
+        defined($machine) && $supports_properties->($profile) && ($probes{$machine} //= eval {
+            PVE::Tools::run_command(
+                [PVE::QemuServer::Helpers::get_command_for_arch($arch),
+                    '-machine', $machine, '-nodefaults', '-display', 'none',
+                    '-accel', 'tcg', '-S', '-monitor', 'stdio'],
+                input => "quit\n", timeout => 5, outfunc => sub {}, errfunc => sub {},
+            );
+            1;
+        } // 0);
+    } @installed;
+    return [map {
+        { id => $_, type => 'custom', version => $custom_machines->{$_}->{alias} // $_,
+          profile => { %{$custom_machines->{$_}}, expansionSlots => [PVE::QemuServer::Board::expansion_slots()] } }
+    } @installed];
 }
 
 my sub custom_nvme_port {
     my ($conf, $index) = @_;
     return if !machine_type_is_custom($conf);
-    my @ports = (
-        ['pcie.00.1c.0', '00:1c.0-01:00.0'],
-        ['pcie.00.1c.6', '00:1c.6-04:00.0'],
-        ['pcie.00.1d.0', '00:1d.0-05:00.0'],
-    );
-    die
-        "azw-me-pro-6 supports NVMe controllers nvme0 through nvme2; use nvme-controller to share a controller\n"
-        if $index < 0 || $index > $#ports;
-    return $ports[$index];
+    my $slots = PVE::QemuServer::Board::resolve($conf)->{slots};
+    return $slots->{"nvme$index"} // die "board supports NVMe controllers "
+        . join(', ', sort grep { /^nvme/ } keys %$slots) . "; slot $index unavailable\n";
 }
 
 sub custom_nvme_pci_address {
@@ -71,38 +127,23 @@ sub custom_nvme_serial {
 
 sub custom_sata_address {
     my ($conf, $id) = @_;
-    return if !machine_type_is_custom($conf);
-
-    my $port;
-    if ($id =~ m/^sata([0-5])$/) {
-        $port = $1;
-    } else {
-        # SATA indices name physical ports. Legacy IDE/CD-ROM frontends share
-        # the remaining ports, including empty CD-ROM drives.
-        my @free = grep { !defined($conf->{"sata$_"}) } 0 .. 5;
-        for my $index (0 .. 3) {
-            my $ide = "ide$index";
-            next if !defined($conf->{$ide}) && $ide ne $id;
-            my $candidate = shift @free;
-            die "azw-me-pro-6 has only six shared SATA/IDE ports; no free port for $ide\n"
-                if !defined($candidate);
-            if ($ide eq $id) {
-                $port = $candidate;
-                last;
-            }
-        }
-    }
-    die "invalid azw-me-pro-6 SATA/IDE device '$id'\n" if !defined($port);
-    return ',bus=asm' . int($port / 2) . '.' . ($port % 2) . ',unit=0';
+    return if !machine_type_is_custom($conf) && !$conf->{components};
+    my $r = PVE::QemuServer::Board::resolve({ %$conf, $id => $conf->{$id} // 'none' });
+    my $p = $r->{drives}->{$id} or return;
+    return ",bus=$p->{bus},unit=0";
 }
 
 sub assert_valid_custom_machine_config {
     my ($conf, $nvme_groups) = @_;
-    return if !machine_type_is_custom($conf);
+    if (!machine_type_is_custom($conf)) {
+        PVE::QemuServer::Board::resolve($conf);
+        return;
+    }
 
     die "custom machine is only supported on x86_64\n"
         if PVE::QemuServer::Helpers::get_vm_arch($conf) ne 'x86_64';
 
+    PVE::QemuServer::Board::resolve($conf);
     my %slots;
     for my $id (sort keys %$nvme_groups) {
         my $owner = $nvme_groups->{$id}->{owner};
@@ -111,9 +152,6 @@ sub assert_valid_custom_machine_config {
         die "NVMe controllers '$slots{$slot}' and '$id' use the same custom machine slot $slot\n"
             if $slots{$slot};
         $slots{$slot} = $id;
-    }
-    for my $id (sort grep { /^(?:ide[0-3]|sata[0-5])$/ && defined($conf->{$_}) } keys %$conf) {
-        custom_sata_address($conf, $id);
     }
 }
 
@@ -166,13 +204,13 @@ my $machine_fmt = {
         default_key => 1,
         description => "Specifies the QEMU machine type.",
         verbose_description => "Specifies the QEMU machine type. The x86_64-only custom machine"
-            . " 'azw-me-pro-6' requires a matching custom QEMU build and uses a fixed Q35 11.0 platform."
-            . " It provides NVMe controller slots nvme0 through nvme2 and six shared SATA/IDE ports."
+            . " profiles require a matching QEMU build and select a versioned PC platform."
+            . " Board definitions provide the physical ports."
             . " Higher NVMe disk indices can share one of these controllers as namespaces."
             . " The nvme-slot disk property preserves controller placement during partial restores.",
         type => 'string',
         pattern =>
-            '(pc|pc(-i440fx)?-\d+(\.\d+)+(\+pve\d+)?(\.pxe)?|q35|pc-q35-\d+(\.\d+)+(\+pve\d+)?(\.pxe)?|virt(?:-\d+(\.\d+)+)?(\+pve\d+)?|azw-me-pro-6(?:\+pve0)?)',
+            '(pc|pc(-i440fx)?-\d+(\.\d+)+(\+pve\d+)?(\.pxe)?|q35|pc-q35-\d+(\.\d+)+(\+pve\d+)?(\.pxe)?|virt(?:-\d+(\.\d+)+)?(\+pve\d+)?|' . "(?:$board_pattern)" . '(?:\+pve0)?)',
         maxLength => 40,
         format_description => 'machine type',
         optional => 1,

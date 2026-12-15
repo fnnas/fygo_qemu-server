@@ -49,6 +49,13 @@ __PACKAGE__->register_method({
                     type => 'string',
                     description => "The machine version.",
                 },
+                profile => {
+                    type => 'object',
+                    optional => 1,
+                    additionalProperties => 1,
+                    properties => {},
+                    description => 'Read-only definition of the board and its fixed devices.',
+                },
                 changes => {
                     type => 'string',
                     optional => 1,

@@ -163,7 +163,7 @@ sub print_drivedevice_full {
         }
 
     } elsif ($drive->{interface} eq 'ide' || $drive->{interface} eq 'sata') {
-        my $maxdev = ($drive->{interface} eq 'sata') ? $PVE::QemuServer::Drive::MAX_SATA_DISKS : 2;
+        my $maxdev = ($drive->{interface} eq 'sata') ? $PVE::QemuServer::Drive::AHCI_PORTS : 2;
         my $controller = int($drive->{index} / $maxdev);
         my $unit = $drive->{index} % $maxdev;
 
@@ -223,8 +223,8 @@ sub print_drivedevice_full {
         $device = "nvme,id=$drive_id,drive=drive-$drive_id$pciaddr";
         $device .= PVE::QemuServer::NVMe::controller_options($drive);
     } elsif ($drive->{interface} eq 'usbdisk') {
-        my $port = $drive->{index} + 1;
-        $device = "usb-storage,id=$drive_id,drive=drive-$drive_id,bus=usbdisk-xhci.0,port=$port";
+        my ($bus, $port) = PVE::QemuServer::Board::usb_target($drive);
+        $device = "usb-storage,id=$drive_id,drive=drive-$drive_id,bus=$bus.0,port=$port";
         $device .= ',removable=' . (($drive->{removable} // 1) ? 'on' : 'off');
         if (defined(my $model = $drive->{model})) {
             $model = _escape_qemu_arg_value(URI::Escape::uri_unescape($model));
@@ -236,17 +236,25 @@ sub print_drivedevice_full {
 
     $device .= ",bootindex=$drive->{bootindex}" if $drive->{bootindex};
 
+    my $board_serial;
+    if (($drive->{interface} eq 'sata' || $drive->{interface} eq 'ide')
+        && PVE::QemuServer::Machine::machine_type_is_custom($conf)) {
+        my $board = PVE::QemuServer::Board::resolve({ %$conf, $drive_id => $conf->{$drive_id} // 'none' });
+        my $port = $board->{drives}->{$drive_id};
+        if ($port && (my $slot = $board->{slots}->{$port->{controller}})) {
+            $board_serial = $slot->[1] . '-P' . $port->{port};
+        }
+    }
     if (defined(my $serial = $drive->{serial})) {
         $serial = _escape_qemu_arg_value(URI::Escape::uri_unescape($serial));
         $device .= ",serial=$serial";
-    } elsif (
-        (
-            $drive->{interface} eq 'nvme'
-            && !PVE::QemuServer::Machine::machine_type_is_custom($conf)
-        )
-        || $drive->{interface} eq 'usbdisk'
-    ) {
-        $device .= ",serial=$drive_id";
+    } elsif ($board_serial) {
+        $device .= ",serial=$board_serial";
+    } elsif ($drive->{interface} eq 'nvme' || $drive->{interface} eq 'usbdisk') {
+        my $serial = $drive->{interface} eq 'nvme'
+            ? PVE::QemuServer::Machine::custom_nvme_serial($conf, $drive->{'nvme-slot'} // $drive->{index})
+            : undef;
+        $device .= ',serial=' . ($serial // $drive_id);
     }
 
     if (min_version($machine_version, 10, 0)) { # for the switch to -blockdev
