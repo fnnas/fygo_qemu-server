@@ -17,6 +17,15 @@ use PVE::QemuServer::Machine;
 use PVE::API2::Qemu::Machine;
 
 my $type = 'azw-me-pro-6';
+{
+    my $cfg = PVE::Tools::file_get_contents('../usr/pve-fygo.cfg');
+    for my $fn (0 .. 3) {
+        my ($bridge) = $cfg =~ /^\[device "pci\.$fn"\]([^\[]+)/m;
+        like($bridge, qr/bus = "pcie\.0"/, "pci.$fn has an independent root window");
+        like($bridge, qr/addr = "1e\.$fn"/, "pci.$fn uses its own function");
+        like($bridge, qr/multifunction = "on"/, 'function zero exposes siblings') if !$fn;
+    }
+}
 my $conf = { machine => $type };
 my $volume = 'local:8006/vm-8006-disk-0.raw';
 my $schema = {
