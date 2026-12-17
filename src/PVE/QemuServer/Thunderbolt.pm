@@ -74,9 +74,10 @@ my $dock_format = {
 my $peer_format = {
     host => { $dock_format->{host}->%*, optional => 0, description => 'Local controller.' },
     port => { $dock_format->{port}->%*, optional => 0, maximum => 2, description => 'Local port.' },
-    vmid => { type => 'integer', minimum => 100, maximum => 999999999, description => 'Peer VM ID.' },
-    'remote-host' => { $dock_format->{host}->%*, optional => 0, description => 'Peer controller.' },
-    'remote-port' => { $dock_format->{port}->%*, optional => 0, maximum => 2, description => 'Peer port.' },
+    bridge => PVE::JSONSchema::get_standard_option('pve-bridge-id', { optional => 1 }),
+    vmid => { optional => 1, type => 'integer', minimum => 100, maximum => 999999999, description => 'Peer VM ID.' },
+    'remote-host' => { $dock_format->{host}->%*, optional => 1, description => 'Peer controller.' },
+    'remote-port' => { $dock_format->{port}->%*, optional => 1, maximum => 2, description => 'Peer port.' },
     disconnected => { type => 'boolean', optional => 1, default => 0,
         description => 'Disconnect this cable while reserving the local port.' },
 };
@@ -145,7 +146,7 @@ sub topology {
         } elsif ($id =~ /^tbdock[0-3]$/) {
             $docks->{$id} = parse_property_string($dock_format, $conf->{$id});
         } elsif ($id =~ /^tbpeer[0-3]$/) {
-            $peers->{$id} = parse_property_string($peer_format, $conf->{$id});
+            $peers->{$id} = parse_peer($conf->{$id});
         }
     }
     if (keys %$hosts || keys %$docks) {
@@ -253,14 +254,29 @@ sub topology {
 
 sub parse_peer {
     my ($value) = @_;
-    return parse_property_string($peer_format, $value);
+    my $peer = parse_property_string($peer_format, $value);
+    my $fields = grep { defined($peer->{$_}) } qw(vmid remote-host remote-port);
+    die "select a bridge or a complete remote Thunderbolt endpoint\n"
+        if defined($peer->{bridge}) ? $fields : $fields != 3;
+    return $peer;
 }
 
 sub peer_spec {
     my ($vmid, $id, $value) = @_;
-    my $peer = parse_property_string($peer_format, $value);
+    my $peer = parse_peer($value);
     my ($host, $port, $remote, $other, $target) =
         $peer->@{qw(host port vmid remote-host remote-port)};
+    if (defined($peer->{bridge})) {
+        return if $peer->{disconnected};
+        die "invalid Thunderbolt network endpoint\n" if $id !~ /^tbpeer([0-3])$/;
+        # Ordinary NICs occupy tap<vmid>i0 through i31.
+        my $iface = "tap${vmid}i9$1";
+        my $dir = '/usr/libexec/qemu-server';
+        return {
+            netdev => "type=tap,id=tbnet-$id,ifname=$iface,script=$dir/pve-bridge,downscript=$dir/pve-bridgedown",
+            device => "usb4-peer,id=$id,bus=$host.0,port=$port,netdev=tbnet-$id",
+        };
+    }
     die "$id: cannot connect a Thunderbolt cable to the same VM\n" if $vmid == $remote;
     return if $peer->{disconnected};
     my $server = $vmid < $remote;
@@ -278,6 +294,10 @@ sub peer_devices {
     my @args;
     for my $id (sort keys %$peers) {
         my $spec = peer_spec($vmid, $id, $conf->{$id}) or next;
+        if ($spec->{netdev}) {
+            push @args, '-netdev', $spec->{netdev}, '-device', $spec->{device};
+            next;
+        }
         my $mode = $spec->{server} ? 'server=on,wait=off' : 'reconnect-ms=1000';
         push @args, '-chardev', "socket,id=char-$id,path=$spec->{path},$mode",
             '-device', $spec->{device};

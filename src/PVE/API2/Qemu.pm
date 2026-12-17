@@ -1068,6 +1068,7 @@ my sub check_thunderbolt_peers {
     my ($rpcenv, $user, $vmid, $param) = @_;
     for my $key (grep { /^tbpeer[0-3]$/ } keys %$param) {
         my $peer = PVE::QemuServer::Thunderbolt::parse_peer($param->{$key});
+        next if defined($peer->{bridge}); # check_bridge_access checks SDN.Use
         die "$key: cannot connect a Thunderbolt cable to the same VM\n" if $peer->{vmid} == $vmid;
         $rpcenv->check_vm_perm($user, $peer->{vmid}, undef, ['VM.Config.HWType']);
     }

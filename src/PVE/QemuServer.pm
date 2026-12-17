@@ -4547,8 +4547,13 @@ my sub thunderbolt_check_port {
 }
 
 my sub thunderbolt_peer_remove {
-    my ($vmid, $id) = @_;
+    my ($vmid, $id, $spec) = @_;
+    return if !$spec;
     thunderbolt_device_unplug($vmid, $id);
+    if ($spec->{netdev}) {
+        mon_cmd($vmid, 'netdev_del', id => "tbnet-$id");
+        return;
+    }
     my $chars = mon_cmd($vmid, 'query-chardev');
     mon_cmd($vmid, 'chardev-remove', id => "char-$id")
         if grep { $_->{label} eq "char-$id" } @$chars;
@@ -4556,6 +4561,21 @@ my sub thunderbolt_peer_remove {
 
 my sub thunderbolt_peer_add {
     my ($vmid, $id, $spec) = @_;
+    if (my $netdev = $spec->{netdev}) {
+        my %opts = split(/[=,]/, $netdev);
+        $opts{script} .= '-hotplug';
+        mon_cmd($vmid, 'netdev_add', %opts);
+        eval {
+            qemu_deviceadd($vmid, $spec->{device});
+            qemu_deviceaddverify($vmid, $id);
+        };
+        if (my $err = $@) {
+            eval { mon_cmd($vmid, 'netdev_del', id => $opts{id}) };
+            warn $@ if $@;
+            die $err;
+        }
+        return;
+    }
     my $socket = {
         addr => { type => 'unix', data => { path => $spec->{path} } },
         server => $spec->{server} ? JSON::true : JSON::false,
@@ -4571,7 +4591,7 @@ my sub thunderbolt_peer_add {
         qemu_deviceaddverify($vmid, $id);
     };
     if (my $err = $@) {
-        eval { thunderbolt_peer_remove($vmid, $id) };
+        eval { thunderbolt_peer_remove($vmid, $id, $spec) };
         warn $@ if $@;
         die $err;
     }
@@ -5365,7 +5385,8 @@ sub vmconfig_hotplug_pending {
                 );
             } elsif ($opt =~ /^tbpeer\d+$/) {
                 die "skip\n" if !$hotplug_features->{usb};
-                thunderbolt_peer_remove($vmid, $opt);
+                my $old = PVE::QemuServer::Thunderbolt::peer_spec($vmid, $opt, $conf->{$opt});
+                thunderbolt_peer_remove($vmid, $opt, $old);
             } elsif ($opt =~ /^tbdock\d+$/) {
                 # Keep a dock attached while it has any live child devices.
                 my %next = %$conf;
@@ -5497,7 +5518,8 @@ sub vmconfig_hotplug_pending {
                 thunderbolt_check_port($vmid, $peer->{host}, undef, $peer->{port}) if $spec;
                 my $old = $conf->{$opt}
                     ? PVE::QemuServer::Thunderbolt::peer_spec($vmid, $opt, $conf->{$opt}) : undef;
-                thunderbolt_peer_remove($vmid, $opt) if $old;
+                die "skip\n" if $old && $spec && ($old->{netdev} || $spec->{netdev});
+                thunderbolt_peer_remove($vmid, $opt, $old) if $old;
                 eval { thunderbolt_peer_add($vmid, $opt, $spec) if $spec };
                 if (my $err = $@) {
                     eval { thunderbolt_peer_add($vmid, $opt, $old) if $old };
@@ -7350,6 +7372,12 @@ sub check_bridge_access {
     return 1 if $authuser eq 'root@pam';
 
     for my $opt (sort keys $conf->%*) {
+        if ($opt =~ /^tbpeer[0-3]$/) {
+            my $peer = PVE::QemuServer::Thunderbolt::parse_peer($conf->{$opt});
+            PVE::GuestHelpers::check_vnet_access($rpcenv, $authuser, $peer->{bridge}, undef, undef)
+                if defined($peer->{bridge});
+            next;
+        }
         next if $opt !~ m/^net\d+$/;
         my $net = PVE::QemuServer::Network::parse_net($conf->{$opt});
         my ($bridge, $tag, $trunks) = $net->@{ 'bridge', 'tag', 'trunks' };
