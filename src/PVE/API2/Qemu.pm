@@ -2510,6 +2510,14 @@ my $update_vm_api = sub {
                     $changed = 1;
                 }
                 if ($changed) {
+                    # A new namespace may refer to a dock created by the same
+                    # request. Persist its parent chain with the disk, before
+                    # checking the effective topology a second time.
+                    for my $opt (grep { /^(?:thunderbolt|tbdock)\d+$/ } keys %$param) {
+                        $conf->{pending}->{$opt} = $param->{$opt};
+                        PVE::QemuConfig->remove_from_pending_delete($conf, $opt);
+                        $modified->{$opt} = 1;
+                    }
                     PVE::QemuServer::NVMe::validate_update($conf, {}, []);
                     PVE::QemuConfig->write_config($vmid, $conf);
                 }

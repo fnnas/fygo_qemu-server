@@ -346,6 +346,26 @@ for my $async (0, 1) {
 $storage->mock(volume_size_info => sub { $size });
 
 for my $async (0, 1) {
+    $reset->($cases[0]);
+    $running = 0;
+    $conf = { machine => 'q35', pending => {} };
+    my $params = {
+        node => 'pve',
+        vmid => 8006,
+        thunderbolt0 => 'usb4-generic',
+        tbdock0 => 'host=thunderbolt0,port=1',
+        nvme0 => "$owner_volume,nvme-dock=tbdock0",
+    };
+    $async
+        ? PVE::API2::Qemu->update_vm_async($params)
+        : PVE::API2::Qemu->update_vm($params);
+    like($conf->{nvme0}, qr/nvme-dock=tbdock0/, 'disk and new dock applied together');
+    for my $saved (@written_configs) {
+        PVE::QemuServer::NVMe::validate_update($saved, {}, []);
+    }
+}
+
+for my $async (0, 1) {
     $running = 0;
     $reset->($cases[0]);
     $conf = { pending => {} };
