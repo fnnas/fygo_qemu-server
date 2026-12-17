@@ -479,4 +479,16 @@ eval { PVE::QemuServer::Thunderbolt::topology({ %$peer_conf, tbpeer1 => $off }, 
 like($@, qr/already occupied/, 'disconnected cables reserve their port');
 eval { PVE::QemuServer::Thunderbolt::topology({ %$peer_conf, tbdock2 => 'host=thunderbolt0,port=1' }, {}) };
 like($@, qr/already occupied/, 'dock and cable cannot share a port');
+my $bridge = 'host=thunderbolt0,port=1,bridge=enp1s0-ovs';
+my $net = PVE::QemuServer::Thunderbolt::peer_spec(100, 'tbpeer0', $bridge);
+like($net->{netdev}, qr/type=tap,id=tbnet-tbpeer0,ifname=tap100i90,/, 'independent bridge TAP');
+like($net->{device}, qr/netdev=tbnet-tbpeer0$/, 'USB4 endpoint receives network backend');
+my @boot = PVE::QemuServer::Thunderbolt::peer_devices(100, { tbpeer0 => $bridge }, $peers);
+is($boot[0], '-netdev', 'host bridge does not create a peer socket');
+ok(!PVE::QemuServer::Thunderbolt::peer_spec(100, 'tbpeer0', "$bridge,disconnected=1"),
+    'disconnected host endpoint has no TAP');
+for my $bad ($local . ',bridge=vmbr0', "$bridge,vmid=101", 'host=thunderbolt0,port=1') {
+    eval { PVE::QemuServer::Thunderbolt::parse_peer($bad) };
+    like($@, qr/select a bridge/, 'reject ambiguous or incomplete endpoint');
+}
 done_testing();
