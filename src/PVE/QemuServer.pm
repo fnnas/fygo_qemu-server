@@ -211,6 +211,60 @@ my $vga_fmt = {
         description => 'Host DRM render node for a display using OpenGL.'
             . ' Leave unset to let EGL select a render node automatically.',
     },
+    monitor => {
+        type => 'boolean',
+        optional => 1,
+        description => 'Configure the primary virtual monitor at startup.',
+    },
+    'xres' => {
+        type => 'integer',
+        optional => 1,
+        minimum => 320,
+        maximum => 8192,
+        description => 'Preferred width in pixels.',
+    },
+    'yres' => {
+        type => 'integer',
+        optional => 1,
+        minimum => 200,
+        maximum => 8192,
+        description => 'Preferred height in pixels.',
+    },
+    'refresh' => {
+        type => 'number',
+        optional => 1,
+        minimum => 1,
+        maximum => 500,
+        description => 'Preferred refresh rate in Hz.',
+    },
+    'diagonal' => {
+        type => 'number',
+        optional => 1,
+        minimum => 0.1,
+        maximum => 150,
+        description => 'Panel diagonal in inches.',
+    },
+    'ppi' => {
+        type => 'number',
+        optional => 1,
+        minimum => 1,
+        maximum => 5000,
+        description => 'Physical pixel density.',
+    },
+    'width-mm' => {
+        type => 'integer',
+        optional => 1,
+        minimum => 10,
+        maximum => 2559,
+        description => 'Panel width in millimeters.',
+    },
+    'height-mm' => {
+        type => 'integer',
+        optional => 1,
+        minimum => 10,
+        maximum => 2559,
+        description => 'Panel height in millimeters.',
+    },
     'ati-model' => {
         type => 'string',
         optional => 1,
@@ -1570,6 +1624,60 @@ my sub map_vga_model {
     return $arch eq 'aarch64' ? $vga_map_aarch64->{$vga_type} : $vga_map->{$vga_type};
 }
 
+# Only the primary adapter gets the monitor, including multi-adapter QXL.
+sub monitor_options {
+    my ($vga) = @_;
+
+    my ($x, $y, $hz, $inch, $ppi, $w, $h) =
+        $vga->@{qw(xres yres refresh diagonal ppi width-mm height-mm)};
+    if (!$vga->{monitor}) {
+        die "monitor options require monitor=1\n" if $x || $y || $hz || $inch || $ppi || $w || $h;
+        return '';
+    }
+
+    my $type = $vga->{type} // 'std';
+    my $qxl = $type =~ /^qxl(?:[234]|-pci)?$/;
+    die "unsupported custom monitor for display type '$type'\n"
+        if !$qxl && $type !~ /^(?:std|secondary-vga|bochs-display|ati-vga|virtio(?:-.*)?)$/;
+    die "xres and yres must be set together\n" if defined($x) != defined($y);
+    $x //= 1280;
+    $y //= 800;
+    my $options = ",xres=$x,yres=$y";
+    if ($qxl) {
+        die "QXL only supports monitor resolution\n" if $hz || $inch || $ppi || $w || $h;
+        return $options;
+    }
+
+    die "standard VGA width must be a multiple of 8 pixels\n"
+        if $type =~ /^(?:std|secondary-vga)$/ && $x % 8;
+    die "width-mm and height-mm must be set together\n" if defined($w) != defined($h);
+    die "select only one physical size format\n" if ($inch && ($ppi || $w)) || ($ppi && $w);
+    $ppi = sqrt($x * $x + $y * $y) / $inch if $inch;
+    if ($ppi) {
+        $w = int(25.4 * $x / $ppi + 0.5);
+        $h = int(25.4 * $y / $ppi + 0.5);
+    }
+    $options .= ',fixed-edid=on';
+    if (defined($w)) {
+        die "physical display dimensions must be 10 to 2559 mm\n"
+            if $w < 10 || $h < 10 || $w > 2559 || $h > 2559;
+        $options .= ",width-mm=$w,height-mm=$h";
+    }
+    my $millihertz = int(($hz // 75) * 1000 + 0.5);
+    $options .= ",refresh_rate=$millihertz" if defined($hz);
+
+    # These devices cannot carry a DisplayID extension. Match the fixed
+    # monitor timing generator's 10 kHz clock and 12-bit base EDID limits.
+    if ($type eq 'ati-vga' || $type eq 'bochs-display') {
+        my $blank = int($y / 32);
+        $blank = 12 if $blank < 12;
+        my $clock = int(($millihertz * ($x + 160) * ($y + $blank) + 5000000) / 10000000);
+        die "display mode requires DisplayID, use VirtIO or lower the refresh rate\n"
+            if $x >= 4096 || $y >= 4096 || $clock >= 65536;
+    }
+    return $options;
+}
+
 sub print_vga_device {
     my ($conf, $vga, $arch, $machine_version, $id, $qxlnum) = @_;
 
@@ -1578,6 +1686,7 @@ sub print_vga_device {
     die "MMIO graphics require the aarch64 virt machine\n"
         if $vga->{type} =~ m/^virtio-gpu(?:-gl)?-device$/ && $arch ne 'aarch64';
 
+    my $monitor = $id ? '' : monitor_options($vga);
     if ($vga->{type} eq 'ramfb') {
         die "ramfb requires UEFI firmware (bios=ovmf)\n"
             if ($conf->{bios} // '') ne 'ovmf' && $arch ne 'aarch64';
@@ -1628,12 +1737,18 @@ sub print_vga_device {
         } else {
             $memory = ",vgamem_mb=$vga->{memory}";
         }
+    } elsif ($qxlnum && $monitor && $vga->{xres}) {
+        # QXL rejects modes whose primary 32-bit surface exceeds VGA memory.
+        my $bytes = $vga->{xres} * $vga->{yres} * 4;
+        my $mb = 16;
+        $mb *= 2 while $mb < 256 && $mb * 1024 * 1024 < $bytes;
+        $memory = ",vgamem_mb=$mb" if $mb > 16;
     } elsif ($qxlnum && $id) {
         $memory = ",ram_size=67108864,vram_size=33554432";
     }
 
     my $edidoff = "";
-    if ($type eq 'VGA' && windows_version($conf->{ostype})) {
+    if (!$monitor && $type eq 'VGA' && windows_version($conf->{ostype})) {
         $edidoff = ",edid=off" if (!defined($conf->{bios}) || $conf->{bios} ne 'ovmf');
     }
 
@@ -1655,7 +1770,7 @@ sub print_vga_device {
     my $options = '';
     $options .= ",model=$vga->{'ati-model'}" if $vga->{type} eq 'ati-vga' && $vga->{'ati-model'};
     $options .= ',chardev=vgpu' if vga_is_vhost_user($vga);
-    return "$type,id=${vgaid}${memory}${max_outputs}${pciaddr}${edidoff}${options}";
+    return "$type,id=${vgaid}${memory}${max_outputs}${pciaddr}${edidoff}${options}$monitor";
 }
 
 sub vga_is_vhost_user {
@@ -3242,6 +3357,7 @@ my sub get_vga_properties {
     my ($conf, $arch, $machine_version, $winversion) = @_;
 
     my $vga = parse_vga($conf->{vga});
+    monitor_options($vga) if ($vga->{type} // '') =~ /^(?:none|serial|mdev)/;
 
     die "gl is only supported with VGA type mdev\n"
         if defined($vga->{gl}) && ($vga->{type} // '') ne 'mdev';
