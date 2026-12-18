@@ -1605,6 +1605,7 @@ __PACKAGE__->register_method({
 
                     my $vga = PVE::QemuServer::parse_vga($conf->{vga});
                     PVE::QemuServer::assert_clipboard_config($vga);
+                    PVE::QemuServer::monitor_options($vga);
 
                     PVE::QemuServer::Drive::warn_about_virtio_win_issues_in_config($conf);
 
@@ -2723,6 +2724,7 @@ my $update_vm_api = sub {
             } elsif ($opt eq 'vga') {
                 my $vga = PVE::QemuServer::parse_vga($param->{$opt});
                 PVE::QemuServer::assert_clipboard_config($vga);
+                PVE::QemuServer::monitor_options($vga);
                 $conf->{pending}->{$opt} = $param->{$opt};
             } elsif ($opt =~ m/^usb\d+/) {
                 if (my $olddevice = $conf->{$opt}) {

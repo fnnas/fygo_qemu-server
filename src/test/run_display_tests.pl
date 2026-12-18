@@ -235,4 +235,29 @@ for my $type (
     );
 }
 
+my $custom = 'virtio,monitor=1,xres=3840,yres=2160,refresh=59.94,diagonal=27';
+eval { PVE::JSONSchema::validate({ vga => $custom }, $schema); };
+is($@, '', 'accept fractional refresh and monitor size');
+like(
+    device('virtio', undef, PVE::QemuServer::parse_vga($custom)),
+    qr/,xres=3840,yres=2160,fixed-edid=on,width-mm=598,height-mm=336,refresh_rate=59940$/,
+    '4K monitor with physical dimensions and millihertz',
+);
+like(device('virtio', undef, { monitor => 1, ppi => 100 }), qr/width-mm=325,height-mm=203/,
+    'convert pixel density to millimeters');
+like(device('qxl', undef, { monitor => 1 }), qr/,xres=1280,yres=800$/, 'QXL resolution only');
+my $uhd = { monitor => 1, xres => 3840, yres => 2160 };
+like(device('qxl', undef, $uhd), qr/,vgamem_mb=32,/, 'QXL fits the primary 4K surface');
+like(device('qxl', 16, $uhd), qr/,vgamem_mb=16,/, 'preserve explicit QXL memory');
+unlike(device('qxl', undef, { monitor => 1 }), qr/vgamem_mb/, 'keep default QXL memory');
+unlike(device('std', undef), qr/fixed-edid|xres/, 'unconfigured display is unchanged');
+for my $bad (
+    'std,xres=800,yres=600', 'virtio,monitor=1,xres=800', 'std,monitor=1,xres=750,yres=1624',
+    'qxl,monitor=1,refresh=60', 'vmware,monitor=1', 'virtio,monitor=1,ppi=120,diagonal=22',
+    'virtio,monitor=1,height-mm=200', 'bochs-display,monitor=1,xres=5120,yres=2160',
+) {
+    eval { PVE::QemuServer::monitor_options(PVE::QemuServer::parse_vga($bad)); };
+    ok($@, "reject $bad");
+}
+
 done_testing();
