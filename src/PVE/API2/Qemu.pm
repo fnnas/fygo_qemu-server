@@ -1604,6 +1604,10 @@ __PACKAGE__->register_method({
                     }
 
                     my $vga = PVE::QemuServer::parse_vga($conf->{vga});
+                    if (!defined($vga->{type})) {
+                        $vga->{type} = 'virtio';
+                        $conf->{vga} = $conf->{vga} ? "virtio,$conf->{vga}" : 'virtio';
+                    }
                     PVE::QemuServer::assert_clipboard_config($vga);
                     PVE::QemuServer::monitor_options($vga);
 
