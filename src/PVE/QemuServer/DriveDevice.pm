@@ -1,6 +1,7 @@
 package PVE::QemuServer::DriveDevice;
 
 use strict;
+use PVE::QemuServer::DiskHealth;
 use warnings;
 
 use URI::Escape;
@@ -99,6 +100,7 @@ sub print_drivedevice_full {
         }
         $device .= ",spec_version=$drive->{'sd-spec-version'}"
             if $sdcard && defined($drive->{'sd-spec-version'});
+        $device .= PVE::QemuServer::DiskHealth::options($drive);
         # SD/eMMC frontends have no serial, write-cache or block error properties.
         # SD boot priority belongs to the dedicated SDHCI controller.
         return $device;
@@ -122,6 +124,7 @@ sub print_drivedevice_full {
         my $device_type =
             PVE::QemuServer::Drive::get_scsi_device_type($drive, $storecfg, $machine_version);
 
+        die "health overrides require scsi-hd\n" if $drive->{health} && $device_type ne 'hd';
         if (!$conf->{scsihw} || $conf->{scsihw} =~ m/^lsi/ || $conf->{scsihw} eq 'pvscsi') {
             $device = "scsi-$device_type,bus=$controller_prefix$controller.0,scsi-id=$unit";
         } else {
@@ -270,6 +273,8 @@ sub print_drivedevice_full {
         }
     }
 
+    $device .= PVE::QemuServer::DiskHealth::options($drive)
+        if $drive->{interface} ne 'nvme';
     return $device;
 }
 

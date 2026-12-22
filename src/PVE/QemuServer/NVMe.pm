@@ -1,6 +1,7 @@
 package PVE::QemuServer::NVMe;
 
 use strict;
+use PVE::QemuServer::DiskHealth;
 use warnings;
 
 use Digest::SHA qw(sha1_hex);
@@ -34,7 +35,7 @@ my @namespace_options = qw(
 my @subsystem_options = qw(subsystem subnqn nvme-paths fdp fdp-nrg fdp-nruh fdp-runs);
 
 sub controller_option_names {
-    return ('serial', 'nvme-slot', @controller_options, @subsystem_options);
+    return ('serial', 'health', 'nvme-slot', @controller_options, @subsystem_options);
 }
 
 sub option_names {
@@ -638,6 +639,7 @@ sub _qemu_option {
 sub controller_options {
     my ($drive) = @_;
     my $options = _qemu_option('use-intel-id', $drive->{'use-intel-id'} // 1);
+    $options .= PVE::QemuServer::DiskHealth::options($drive);
     for my $option (grep { $_ ne 'use-intel-id' } @controller_options) {
         next if !defined($drive->{$option});
         $options .= _qemu_option($option, $drive->{$option});
