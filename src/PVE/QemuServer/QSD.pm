@@ -39,7 +39,9 @@ sub start($id) {
         $pidfile,
     ];
 
-    PVE::Tools::run_command($cmd);
+    # Some QSD builds keep stderr open after daemonizing. Waiting for a
+    # captured stderr pipe to reach EOF would stall until the daemon exits.
+    system(@$cmd) == 0 or die "starting QEMU storage daemon $id failed (status $?)\n";
 
     my $pid = PVE::QemuServer::Helpers::qsd_running_locally($id);
     syslog("info", "QEMU storage daemon $id started with PID $pid.");

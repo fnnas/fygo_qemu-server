@@ -813,8 +813,19 @@ my %import_from_fmt = (
     },
 );
 
+my $layout_fmt = {
+    type => 'string',
+    pattern => '^[a-zA-Z0-9_-]+$',
+    maxLength => 49152,
+    format_description => 'base64url',
+    optional => 1,
+    description => 'Initialize a newly allocated empty disk once. Base64url UTF-8 JSON, e.g. '
+        . '{"mode":"whole","fs":"ext4","label":"DATA"} or '
+        . '{"mode":"gpt","parts":[{"start":"1MiB","end":"100%","fs":"none"}]}.',
+};
+
 my $alldrive_fmt_with_alloc = {
-    %$alldrive_fmt, %import_from_fmt,
+    %$alldrive_fmt, %import_from_fmt, 'init-layout' => $layout_fmt,
 };
 
 my $unused_fmt = {
@@ -847,6 +858,8 @@ my $desc_with_alloc = sub {
     my $new_desc = dclone($desc);
 
     $new_desc->{format}->{'import-from'} = $import_from_fmt{'import-from'};
+    $new_desc->{format}->{'init-layout'} = $layout_fmt
+        if $type ne 'efidisk' && $type ne 'tpmstate';
 
     my $extra_note = '';
     if ($type eq 'efidisk') {

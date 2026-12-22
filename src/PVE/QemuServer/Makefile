@@ -16,6 +16,7 @@ SOURCES=Agent.pm	\
 	CPUConfig.pm	\
 	CPUFlags.pm	\
 	DBusVMState.pm	\
+	DiskLayout.pm	\
 	Drive.pm	\
 	DriveDevice.pm	\
 	EMMC.pm		\
