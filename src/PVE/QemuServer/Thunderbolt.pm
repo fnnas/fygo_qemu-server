@@ -1,6 +1,7 @@
 package PVE::QemuServer::Thunderbolt;
 
 use strict;
+use PVE::QemuServer::DiskHealth;
 use warnings;
 
 use URI::Escape qw(uri_unescape);
@@ -309,12 +310,14 @@ sub peer_devices {
 my @nvme_options = qw(model firmware-version use-intel-id);
 
 sub nvme_options {
-    return @nvme_options;
+    return ('health', @nvme_options);
 }
 
 sub nvme_properties {
     my ($drive) = @_;
     my %properties;
+    $properties{'storage-health'} = PVE::QemuServer::DiskHealth::spec($drive)
+        if $drive->{health};
     for my $opt (@nvme_options) {
         next if !defined($drive->{$opt});
         $properties{"nvme-$opt"} = $opt eq 'use-intel-id'
@@ -435,7 +438,7 @@ sub devices {
                 PVE::Tools::run_command(
                     [$binary, '-device', 'usb4-device,help'],
                     timeout => 10,
-                    outfunc => sub { $properties{$1} = 1 if $_[0] =~ /^\s*((?:x|nvme)-[\w-]+)=</ },
+                    outfunc => sub { $properties{$1} = 1 if $_[0] =~ /^\s*((?:x|nvme|storage)-[\w-]+)=</ },
                     errfunc => sub { },
                 );
             };

@@ -1,6 +1,7 @@
 package PVE::QemuServer::Drive;
 
 use strict;
+use PVE::QemuServer::DiskHealth;
 use warnings;
 
 use IO::File;
@@ -173,6 +174,12 @@ our $drivedesc_hash;
 our $drivedesc_hash_with_alloc = {};
 
 my %drivedesc_base = (
+    health => {
+        type => 'string', optional => 1, maxLength => 8192,
+        pattern => '^[A-Za-z0-9_-]+$',
+        format_description => 'base64url',
+        description => 'Base64url JSON device health overrides.',
+    },
     disconnected => {
         type => 'boolean',
         description => 'Keep this disk configured and hide it from the guest.',
@@ -648,7 +655,7 @@ my $sdcard_fmt = {
     },
     media => { %{ $drivedesc_base{media} }, enum => ['disk'] },
 };
-delete $sdcard_fmt->@{qw(serial rerror werror discard)};
+delete $sdcard_fmt->@{qw(serial rerror werror discard health)};
 my $sdcarddesc = {
     optional => 1,
     type => 'string',
@@ -674,6 +681,7 @@ PVE::JSONSchema::register_standard_option("pve-qm-sata", $satadesc);
 my $virtio_fmt = {
     %drivedesc_base, %iothread_fmt, %readonly_fmt,
 };
+delete $virtio_fmt->{health};
 my $virtiodesc = {
     optional => 1,
     type => 'string',
@@ -1083,6 +1091,11 @@ sub parse_drive {
     return if !$res;
     $res->{interface} = $interface;
     $res->{index} = $index;
+
+    if (defined($res->{health})) {
+        eval { PVE::QemuServer::DiskHealth::spec($res); };
+        return if $@;
+    }
 
     return if $res->{disconnected} && ($res->{file} eq 'none' || drive_is_cdrom($res));
 

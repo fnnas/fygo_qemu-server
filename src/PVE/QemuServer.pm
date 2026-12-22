@@ -1,6 +1,7 @@
 package PVE::QemuServer;
 
 use strict;
+use PVE::QemuServer::DiskHealth;
 use warnings;
 
 use Cwd 'abs_path';
@@ -6131,6 +6132,53 @@ my sub disk_frontend_settings_for_compare {
     return print_drive(\%options);
 }
 
+my sub update_disk_health {
+    my ($vmid, $conf, $id, $old, $drive) = @_;
+    my ($spec, $rpm) = PVE::QemuServer::DiskHealth::profile($drive);
+    my (undef, $oldrpm) = PVE::QemuServer::DiskHealth::profile($old);
+    my @targets = ($id);
+    if (my $dock = $drive->{'nvme-dock'}) {
+        my $mode = thunderbolt_disk_mode($conf, $id, $drive);
+        return 1 if $mode eq 'parked';
+        return 1 if $mode eq 'downstream' && $drive->{disconnected};
+        @targets = ($mode eq 'builtin' ? $dock : "tb-$id");
+    } elsif ($drive->{interface} eq 'nvme'
+        && PVE::QemuServer::NVMe::has_explicit_namespace($conf, $drive)) {
+        @targets = map { "nvme-ctrl-$id" . ($_ ? "-path$_" : '') }
+            0 .. (($drive->{'nvme-paths'} // 1) - 1);
+    } elsif ($drive->{disconnected}) {
+        return 1;
+    }
+    # ATA Identify is cached at realize. Defer a rotation change until cold boot.
+    die "skip\n" if $drive->{interface} =~ /^(ide|sata)$/ && $rpm != $oldrpm
+        && ($rpm > 1 || $oldrpm > 1);
+    my %previous;
+    my @changed;
+    my %args = (property => 'storage-health');
+    eval {
+        for my $target (@targets) {
+            $args{path} = "/machine/peripheral/$target";
+            $previous{$target} = mon_cmd($vmid, 'qom-get', %args);
+        }
+        for my $target (@targets) {
+            $args{path} = "/machine/peripheral/$target";
+            mon_cmd($vmid, 'qom-set', %args, value => $spec);
+            push @changed, $target;
+        }
+    };
+    if ($@) {
+        my $error = $@;
+        for my $target (reverse @changed) {
+            $args{path} = "/machine/peripheral/$target";
+            eval { mon_cmd($vmid, 'qom-set', %args, value => $previous{$target}); };
+            die "disk health rollback failed: $@" if $@;
+        }
+        warn "deferring disk health update: $error";
+        die "skip\n";
+    }
+    return 1;
+}
+
 sub vmconfig_update_disk {
     my ($storecfg, $conf, $hotplug, $vmid, $opt, $value, $arch, $machine_type) = @_;
 
@@ -6141,6 +6189,13 @@ sub vmconfig_update_disk {
         my $oldmedia = $old_drive->{media} || 'disk';
         die "unable to change media type\n" if $media ne $oldmedia;
 
+        if (safe_string_ne($drive->{health}, $old_drive->{health})
+            && !safe_boolean_ne($drive->{disconnected}, $old_drive->{disconnected})
+            && disk_frontend_settings_for_compare($drive, 'health')
+            eq disk_frontend_settings_for_compare($old_drive, 'health')) {
+            return update_disk_health($vmid, $conf, $opt, $old_drive, $drive);
+        }
+
         # A disconnected frontend can be recreated with new identity settings.
         # Only consider those settings after establishing that the connection
         # change or the existing detached disk is targeting the same device.
@@ -6150,6 +6205,9 @@ sub vmconfig_update_disk {
             && !safe_string_ne($drive->{'nvme-dock'}, $old_drive->{'nvme-dock'})
             && !safe_string_ne($drive->{'nvme-dock-port'}, $old_drive->{'nvme-dock-port'})) {
             @identity = disconnected_disk_identity_options($conf, $opt, $old_drive);
+            push @identity, 'health' if $drive->{interface} =~ /^(scsi|usbdisk)$/;
+            push @identity, 'ssd' if $drive->{interface} eq 'scsi'
+                && ($drive->{health} || $old_drive->{health});
         }
         my $frontend_unchanged =
             disk_frontend_settings_for_compare($drive, @identity)
