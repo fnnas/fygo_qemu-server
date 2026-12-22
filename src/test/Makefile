@@ -5,6 +5,11 @@ test: test_thunderbolt
 test: test_disk_disconnect
 test: test_battery
 test: test_ups
+test: test_disk_layout
+
+.PHONY: test_disk_layout
+test_disk_layout:
+	perl -I../ ./run_disk_layout_tests.pl
 
 .PHONY: test_ups
 test_ups:

@@ -35,6 +35,7 @@ use PVE::QemuServer::BlockJob;
 use PVE::QemuServer::Cloudinit;
 use PVE::QemuServer::CPUConfig;
 use PVE::QemuServer::Drive qw(checked_volume_format checked_parse_volname);
+use PVE::QemuServer::DiskLayout;
 use PVE::QemuServer::EMMC;
 use PVE::QemuServer::SDCard;
 use PVE::QemuServer::NVMe;
@@ -122,6 +123,10 @@ my $check_drive_param = sub {
         my $drive = PVE::QemuServer::parse_drive($opt, $param->{$opt}, 1);
         raise_param_exc({ $opt => "unable to parse drive options" }) if !$drive;
 
+        if (defined($drive->{'init-layout'})) {
+            eval { PVE::QemuServer::DiskLayout::validate_request($drive); };
+            raise_param_exc({ $opt => "$@" }) if $@;
+        }
         if ($drive->{'import-from'}) {
             if ($drive->{file} !~ $PVE::QemuServer::Drive::NEW_DISK_RE || $3 != 0) {
                 raise_param_exc({
@@ -529,6 +534,7 @@ my sub create_disks : prototype($$$$$$$$$$$) {
             print "$ds: successfully created disk '$res->{$ds}'\n";
         } elsif ($volid =~ $PVE::QemuServer::Drive::NEW_DISK_RE) {
             my ($storeid, $size) = ($2 || $default_storage, $3);
+            my $layout = delete $disk->{'init-layout'};
             my $nvme_import_size;
             my $initialize_nvme_pi =
                 $disk->{interface} eq 'nvme' && $disk->{pi} && !$disk->{'import-from'};
@@ -698,6 +704,9 @@ my sub create_disks : prototype($$$$$$$$$$$) {
                 }
 
                 push @$vollist, $volid;
+                PVE::QemuServer::DiskLayout::initialize(
+                    $storecfg, $vmid, { %$disk, file => $volid }, $layout,
+                ) if defined($layout);
                 PVE::QemuServer::QemuImage::initialize_nvme_pi(
                     $storecfg,
                     { %$disk, file => $volid },
