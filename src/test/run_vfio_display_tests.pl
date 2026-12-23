@@ -251,4 +251,210 @@ is(
     is_deeply(\@monitor, [], 'display updates and removal never send hotplug commands');
 }
 
+{
+    my $card = 'pcie=1,tb-dock=tbdock0,tb-slot=2';
+    my $vm = {
+        machine => 'q35',
+        thunderbolt0 => 'usb4-generic',
+        tbdock0 => 'host=thunderbolt0,port=1',
+        hostpci0 => "0000:01:00,$card,rombar=0,vendor-id=0x1234",
+        hostpci1 => 'mapping=gpu,pcie=1,tb-dock=tbdock0,tb-slot=1',
+        boot => 'order=hostpci0;hostpci1',
+    };
+    my $eight = join(';', map { "03:00.$_" } 0 .. 7);
+    my $seven = join(';', map { "03:00.$_" } 0 .. 6);
+    for my $case (
+        ['00:02.0;0000:00:02.0', qr/overlaps/],
+        ['01:00;0000:01:00.1', qr/overlaps/],
+        ["$eight;02:00.0", qr/eight functions/],
+        ["$seven;01:00", qr/eight functions/],
+        ['01:00,mdev=test', qr/single PCI function/],
+        ['01:00.0;02:00.0,mdev=test', qr/single PCI function/],
+        ['01:00.0,mapping=gpu', qr/either host or mapping/],
+    ) {
+        my $changes = { hostpci0 => "$case->[0],$card" };
+        eval { PVE::QemuServer::NVMe::validate_update($vm, $changes, []) };
+        like($@, $case->[1], "reject invalid dock assignment $case->[0]");
+    }
+    my $validate = sub($changes, $deletions = [], $pending = {}) {
+        eval {
+            PVE::QemuServer::NVMe::validate_update(
+                { %$vm, pending => $pending },
+                $changes,
+                $deletions,
+            );
+        };
+        return $@;
+    };
+    is($validate->({ hostpci0 => "$eight,$card" }), '', 'eight functions fit in a dock slot');
+    like($validate->({ hostpci2 => '01:00.1' }), qr/overlaps/,
+        'board function conflicts with dock');
+    like(
+        $validate->({ hostpci0 => "02:00,$card" }, [], { hostpci2 => '02:00.0' }),
+        qr/overlaps/,
+        'pending board assignment conflicts with new dock',
+    );
+    is(
+        $validate->({ hostpci0 => "02:00,$card" }, ['hostpci2'], { hostpci2 => '02:00.0' }),
+        '',
+        'deleting the other assignment in the same update frees its address',
+    );
+    is($validate->({ hostpci2 => '0001:01:00.0' }), '', 'different PCI domains do not overlap');
+    is(
+        $validate->({ hostpci0 => "01:00.0,$card", hostpci2 => '01:00.1' }),
+        '',
+        'sibling functions can be selected separately',
+    );
+    is(
+        $validate->({ hostpci0 => "00:02.0,mdev=test,$card", hostpci2 => '00:02.0,mdev=test' }),
+        '',
+        'MDev instances may share a parent',
+    );
+
+    my $devices = [];
+    {
+        local $pci{'0000:01:00.0'}->{iommugroup} = 0;
+        local $pci{'0000:01:00.1'}->{iommugroup} = 0;
+        local $pci{'0000:00:02.0'}->{iommugroup} = 1;
+        my $other = 'pcie=1,tb-dock=tbdock0,tb-slot=1';
+        my $first = "01:00.0,$card";
+        like(
+            $validate->({ hostpci0 => $first, hostpci1 => '01:00.1' }),
+            qr/IOMMU group 0 cannot span/,
+            'separate DMA spaces reject a split group including group zero',
+        );
+        is(
+            $validate->({ hostpci0 => $first, hostpci1 => "01:00.1,$other" }),
+            '',
+            'same dock shares a DMA space',
+        );
+        is(
+            $validate->({ hostpci0 => $first, hostpci1 => "01:00.1,mdev=test,$other" }),
+            '',
+            'MDev parents do not reserve a physical group',
+        );
+        like(
+            $validate->({ hostpci0 => $first }, [], { hostpci2 => '01:00.1' }),
+            qr/IOMMU group 0 cannot span/,
+            'pending assignment reserves its group',
+        );
+        is(
+            $validate->({ hostpci0 => $first }, ['hostpci2'], { hostpci2 => '01:00.1' }),
+            '',
+            'atomic move frees the old group',
+        );
+
+        my $choose = sub($fixed, $candidates) {
+            my $parsed = {
+                hostpci0 => { 'tb-dock' => 'tbdock0', ids => $candidates },
+                hostpci10 => { ids => [[$fixed]] },
+            };
+            return PVE::QemuServer::PCI::choose_hostpci_devices($parsed, 8006, 1)->{hostpci0}
+                ->{ids}->[0]->{id};
+        };
+        my $one = { id => '01:00.0', iommugroup => 0 };
+        my $two = { id => '01:00.1', iommugroup => 0 };
+        my $free = { id => '02:00.0', iommugroup => 2 };
+        is($choose->($one, [[$one], [$free]]), $free->{id}, 'later fixed address has priority');
+        is($choose->($one, [[$two], [$free]]), $free->{id}, 'skip conflicting group');
+        my @large = map { { id => "03:00.$_", iommugroup => 3 } } 0 .. 8;
+        is($choose->($one, [\@large, [$free]]), $free->{id}, 'skip oversized alternative');
+        is(
+            $choose->($one, [[$large[0], $large[0]], [$free]]),
+            $free->{id},
+            'skip repeated function',
+        );
+        my $pair = {
+            hostpci0 => { 'tb-dock' => 'tbdock0', ids => [[$one], [$free]] },
+            hostpci1 => { 'tb-dock' => 'tbdock1', ids => [[$one], [$two]] },
+        };
+        my $got = PVE::QemuServer::PCI::choose_hostpci_devices($pair, 8006, 1);
+        is(
+            $got->{hostpci0}->{ids}->[0]->{id},
+            $free->{id},
+            'leave the only usable group to the other dock',
+        );
+        is($got->{hostpci1}->{ids}->[0]->{id}, $one->{id}, 'keep preferred compatible candidate');
+        eval { $choose->($one, [[$two], [$one]]) };
+        like($@, qr/could not find a free device/, 'all mappings conflict');
+    }
+    my (undef, undef, undef, $chosen) = PVE::QemuServer::PCI::print_hostpci_devices(
+        8006, $vm, $devices, {}, 0, 'x86_64', {}, 1,
+    );
+    is_deeply($devices, [], 'internal cards do not allocate mainboard root ports');
+    is_deeply($chosen->{hostpci0}->{dock_functions}, [
+        { host => '0000:01:00.0', id => 'hostpci0.0', rombar => '0',
+            'x-pci-vendor-id' => '0x1234' },
+        { host => '0000:01:00.1', id => 'hostpci0.1' },
+    ], 'keep every function, with overrides on the first');
+    is($chosen->{hostpci1}->{dock_functions}->[0]->{host}, '0000:00:02.0',
+        'mapped card uses the reserved alternative');
+    is_deeply(PVE::QemuServer::device_bootorder($vm), {}, 'do not boot through a dock');
+    for my $model (qw(usb4-generic tb3-titan-ridge tb3-alpine-ridge tb3-ice-lake)) {
+        my ($hosts, $docks, $order) = PVE::QemuServer::Thunderbolt::topology(
+            { %$vm, thunderbolt0 => $model }, {},
+        );
+        my @args = PVE::QemuServer::Thunderbolt::devices(
+            $hosts, $docks, $order, undef, 1, 8006, $chosen,
+        );
+        like(join(' ', @args), qr/x-pcie-slot1=.*hostpci1.*x-pcie-slot2=.*hostpci0\.1/,
+            "$model accepts both internal slots");
+    }
+    for my $source ('mapping=gpu', '0000:00:02.0') {
+        my $config = {
+            %$vm,
+            hostpci1 => "$source,mdev=i915-GVTg_V5_8,$card,rombar=0",
+        };
+        delete $config->{hostpci0};
+        my $args = [];
+        my (undef, undef, undef, $selected) = PVE::QemuServer::PCI::print_hostpci_devices(
+            8006, $config, $args, {}, 0, 'x86_64', {}, 1,
+        );
+        is_deeply($args, [], 'no mainboard mdev');
+        my $sysfsdev = '/sys/bus/mdev/devices/00000001-0000-0000-0000-000000008006';
+        is_deeply(
+            $selected->{hostpci1}->{dock_functions},
+            [{ id => 'hostpci1', sysfsdev => $sysfsdev, rombar => '0' }],
+            "$source uses exactly one mediated instance, never the parent",
+        );
+        my ($hosts, $docks, $order) = PVE::QemuServer::Thunderbolt::topology($config, {});
+        my @ports = PVE::QemuServer::Thunderbolt::devices(
+            $hosts, $docks, $order, undef, 1, 8006, $selected,
+        );
+        like(join(' ', @ports), qr/x-pcie-slot2=.*sysfsdev.*000000008006/, 'mdev on slot 2');
+    }
+    my $chain = {
+        %$vm,
+        tbdock3 => 'parent=tbdock0,port=1,disconnected=1',
+        hostpci1 => 'mapping=gpu,pcie=1,tb-dock=tbdock3,tb-slot=1',
+    };
+    my ($hosts, $docks, $order) = PVE::QemuServer::Thunderbolt::topology($chain, {});
+    my @ports = PVE::QemuServer::Thunderbolt::devices(
+        $hosts, $docks, $order, undef, 1, 8006, $chosen,
+    );
+    like(
+        join(' ', @ports),
+        qr/id=thunderbolt0-port1,\S*mem-reserve=256M,pref64-reserve=8G/,
+        'reserve both MMIO windows before connecting the child GPU',
+    );
+    like(
+        join(' ', @ports),
+        qr/id=thunderbolt0-port2,\S*mem-reserve=32M/,
+        'unrelated port keeps its default window',
+    );
+    for my $bad (
+        ["0000:00:02.7,$card", qr/already in use/],
+        ['0000:00:02.7,pcie=1,tb-slot=1', qr/specify both/],
+        ['0000:00:02.7,pcie=1,tb-dock=tbdock3,tb-slot=1', qr/missing Thunderbolt/],
+        ['0000:00:02.7,tb-dock=tbdock0,tb-slot=1', qr/requires pcie/],
+        ['0000:00:02.7,pcie=1,tb-dock=tbdock0,tb-slot=1,x-vga=1', qr/x-vga/],
+        ['0000:00:02.7,pcie=1,tb-dock=tbdock0,tb-slot=1,mdev=test,display=1', qr/display/],
+    ) {
+        eval { PVE::QemuServer::NVMe::validate_update($vm, { hostpci1 => $bad->[0] }, []) };
+        like($@, $bad->[1], "reject $bad->[0]");
+    }
+    eval { PVE::QemuServer::NVMe::validate_update($vm, {}, ['tbdock0']) };
+    like($@, qr/missing Thunderbolt/, 'prevent removal of a referenced dock');
+}
+
 done_testing();

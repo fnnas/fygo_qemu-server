@@ -483,6 +483,7 @@ sub validate_update {
     my $pending_delete = PVE::AbstractConfig->parse_pending_delete($pending->{delete});
     delete $effective->@{ grep { !exists($changes->{$_}) } keys %$pending_delete };
     delete $effective->{$_} for @{ $deletions // [] };
+    PVE::QemuServer::Thunderbolt::validate_pci_changes($effective, $changes);
     return topology($effective);
 }
 
