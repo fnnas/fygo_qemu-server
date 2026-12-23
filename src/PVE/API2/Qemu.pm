@@ -6406,6 +6406,11 @@ __PACKAGE__->register_method({
 # Keep the hardware API bound to the live configuration. Pending topology
 # changes take effect only when the corresponding devices have been created.
 for my $route (
+    ['thunderbolt', 'GET', 'thunderbolt', 'Read Thunderbolt port state and events.'],
+    ['thunderbolt_display', 'GET', 'thunderbolt/display', 'Capture the secondary Thunderbolt monitor.'],
+    ['set_thunderbolt', 'PUT', 'thunderbolt', 'Change a temporary Thunderbolt link setting.'],
+    ['thunderbolt_fault', 'GET', 'thunderbolt/fault', 'Read controller fault rules and counters.'],
+    ['set_thunderbolt_fault', 'PUT', 'thunderbolt/fault', 'Trigger a temporary controller fault.'],
     ['index', 'GET', '', 'Read running state and available simulated components.'],
     ['capabilities', 'GET', 'capabilities', 'List simulated hardware controls.'],
     ['status', 'GET', 'status', 'Read simulated hardware state.'],
@@ -6417,6 +6422,7 @@ for my $route (
     my ($op, $method, $suffix, $desc) = @$route;
     my $write = $method ne 'GET';
     my $priv = $write ? 'VM.Config.HWType' : 'VM.Audit';
+    $priv = 'VM.Console' if $op eq 'thunderbolt_display';
     my $properties = {
         node => get_standard_option('pve-node'),
         vmid => get_standard_option('pve-vmid'),
@@ -6424,7 +6430,25 @@ for my $route (
     if ($suffix =~ /\{id\}/) {
         $properties->{id} = { type => 'string', maxLength => 64, description => 'Component ID.' };
     }
-    if ($op eq 'events') {
+    if ($suffix eq 'thunderbolt/fault') {
+        $properties->{host} = { type => 'string', enum => [qw(thunderbolt0 thunderbolt1)],
+            description => 'Thunderbolt controller.' };
+        if ($write) {
+            $properties->{action} = { type => 'string', enum => [qw(drop delay clear router interface)],
+                description => 'Affect one control reply, clear the rule, or reset the router or interface.' };
+            $properties->{delay} = { type => 'integer', minimum => 1, maximum => 60000,
+                optional => 1, description => 'Delay in milliseconds for the delay action.' };
+        }
+    } elsif ($op eq 'set_thunderbolt') {
+        $properties->{host} = { type => 'string', enum => [qw(thunderbolt0 thunderbolt1)],
+            description => 'Thunderbolt controller.' };
+        $properties->{port} = { type => 'integer', minimum => 1, maximum => 2, description => 'Port number.' };
+        $properties->{mode} = { type => 'string', enum => [qw(up down restore gen3x2 gen2x2 gen3x1 gen2x1)],
+            description => 'Link override or recovery action.' };
+    } elsif ($op eq 'thunderbolt') {
+        $properties->{after} = { type => 'integer', minimum => 0, optional => 1, description => 'Per-adapter sequence cursor.' };
+        $properties->{limit} = { type => 'integer', minimum => 1, maximum => 64, optional => 1, description => 'Page size per adapter.' };
+    } elsif ($op eq 'events') {
         $properties->{after} = { type => 'integer', minimum => 0, optional => 1, description => 'Sequence cursor.' };
         $properties->{limit} = { type => 'integer', minimum => 1, maximum => 500, optional => 1, description => 'Page size.' };
         for my $field (qw(device kind)) {
@@ -6456,6 +6480,12 @@ for my $route (
                 my $running = PVE::QemuServer::check_running($vmid);
                 die "VM $vmid is not running\n" unless $running || $op eq 'capabilities' || $op eq 'index';
                 my $qmp = $running ? sub { mon_cmd($vmid, @_) } : undef;
+                return PVE::QemuServer::Thunderbolt::display_frame($conf, $qmp)
+                    if $op eq 'thunderbolt_display';
+                return PVE::QemuServer::Thunderbolt::fault($conf, $param, $qmp, $write)
+                    if $suffix eq 'thunderbolt/fault';
+                return PVE::QemuServer::Thunderbolt::runtime($conf, $param, $qmp, $write)
+                    if $suffix eq 'thunderbolt';
                 return PVE::QemuServer::Hardware::request($conf, $op, $param, $qmp);
             };
             return $write ? PVE::QemuConfig->lock_config($vmid, $run) : $run->();

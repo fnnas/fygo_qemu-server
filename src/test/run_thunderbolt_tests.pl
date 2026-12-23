@@ -10,9 +10,9 @@ use Test::MockModule;
 use Test::More;
 
 for my $case (
-    ['usb4-generic', '8086', '15ea', '15ea'],
+    ['usb4-generic'],
     ['intel-adl', '8086', '466e', '463f'],
-    ['asm4242', '8086', '15ea', '15ea'],
+    ['asm4242', '1b21', '2423', '2423'],
     ['amd', '1022', '14cd', '14cd'],
     ['tb3-ice-lake', '8086', '8a1d', '8a1f'],
 ) {
@@ -23,6 +23,11 @@ for my $case (
     my @args = PVE::QemuServer::Thunderbolt::devices($h, $d, $o, undef, 1);
     for my $port (1, 2) {
         my ($bridge) = grep { /^usb4-tunnel-port,id=thunderbolt1-port$port,/ } @args;
+        if (!$vendor) {
+            ok($bridge, "generic tunnel port $port exists");
+            unlike($bridge, qr/board-(vendor|device)=/, "port $port keeps the QEMU root port ID");
+            next;
+        }
         my $device = $ids[$port - 1];
         like(
             $bridge,
@@ -221,9 +226,14 @@ my $chain_cmd = join(
     my $cable = 1;
     my @changes;
     my @removed;
+    my @vf_checks;
     $qemu->mock(
         mon_cmd => sub {
             my (undef, $command, %args) = @_;
+            if ($command eq 'qom-list') {
+                push @vf_checks, $cable ? 1 : 0;
+                return $cable ? [{ name => 'hostpci3' }] : [];
+            }
             is($args{path}, '/machine/peripheral/tbdock2', 'operate on the selected dock');
             is($args{property}, 'x-cable', 'use the virtual cable');
             return $cable if $command eq 'qom-get';
@@ -233,7 +243,12 @@ my $chain_cmd = join(
         },
     );
     $qemu->mock(qemu_devicedelverify => sub { push @removed, $_[1]; });
-    my $running = { %$chain, hotplug => 'disk,usb', pending => {} };
+    my $running = {
+        %$chain,
+        hostpci3 => '0000:00:02.7,pcie=1,tb-dock=tbdock0,tb-slot=1',
+        hotplug => 'disk,usb',
+        pending => {},
+    };
     my $toggle = sub {
         my ($value) = @_;
         $running->{pending}->{tbdock2} = $value;
@@ -245,6 +260,7 @@ my $chain_cmd = join(
     is($running->{tbdock2}, $detached->{tbdock2}, 'dock reports disconnected after drain');
     is_deeply([sort @removed], [qw(nvme0 nvme1 nvme2)], 'wait for disks throughout the subtree');
     $toggle->($chain->{tbdock2});
+    is_deeply(\@vf_checks, [0, 1], 'verify child PCI removal and return on parent cable change');
     is_deeply(\@changes, [0, 1], 'reconnecting restores the same dock');
     is($running->{tbdock2}, $chain->{tbdock2}, 'upstream connection is preserved');
     is($running->{nvme0}, $chain->{nvme0}, 'child disk configuration is preserved');
@@ -490,5 +506,135 @@ ok(!PVE::QemuServer::Thunderbolt::peer_spec(100, 'tbpeer0', "$bridge,disconnecte
 for my $bad ($local . ',bridge=vmbr0', "$bridge,vmid=101", 'host=thunderbolt0,port=1') {
     eval { PVE::QemuServer::Thunderbolt::parse_peer($bad) };
     like($@, qr/select a bridge/, 'reject ambiguous or incomplete endpoint');
+}
+{
+    my $live = { machine => 'q35', thunderbolt1 => 'asm4242,port1=gen3x1,port2=gen2x2' };
+    my ($h, $d, $o) = PVE::QemuServer::Thunderbolt::topology($live, {});
+    my @args = PVE::QemuServer::Thunderbolt::devices($h, $d, $o, undef, 1, 900);
+    like(join(' ', @args), qr/port1-mode=2,port2-mode=1/, 'independent cold presets');
+    my @calls;
+    my $qmp = sub {
+        push @calls, [@_];
+        return '{"events":[{"seq":8},{"seq":9},{"seq":10}]}';
+    };
+    my $result = PVE::QemuServer::Thunderbolt::runtime($live, { after => 8, limit => 1 }, $qmp, 0);
+    is_deeply($result->{thunderbolt1}, { events => [{ seq => 9 }], oldest => 8, latest => 10 },
+        'page retains sequence bounds');
+    for my $mode (qw(gen3x2 gen2x2 gen3x1 gen2x1 down up restore)) {
+        my $param = { host => 'thunderbolt1', port => 2, mode => $mode };
+        PVE::QemuServer::Thunderbolt::runtime($live, $param, $qmp, 1);
+        my $value = $mode =~ /^gen/ ? scalar(@calls) - 2 : $mode;
+        is_deeply($calls[-1], ['qom-set', path => '/machine/peripheral/thunderbolt1',
+            property => 'link-control', value => "2:$value"], "temporary $mode");
+    }
+    is($live->{thunderbolt1}, 'asm4242,port1=gen3x1,port2=gen2x2', 'presets unchanged');
+    eval { PVE::QemuServer::Thunderbolt::runtime($live, { host => 'thunderbolt0' }, $qmp, 1) };
+    like($@, qr/not configured/, 'refuse absent controller');
+    my $apply = sub {
+        my ($action, $delay) = @_;
+        my $args = { host => 'thunderbolt1', action => $action, delay => $delay };
+        PVE::QemuServer::Thunderbolt::fault($live, $args, $qmp, 1);
+    };
+    for my $case (
+        [drop => undef, 'x-reply-faults', 'act=drop'],
+        [delay => 500, 'x-reply-faults', 'act=delay delay=500'],
+        [clear => undef, 'x-reply-faults', ''],
+        [router => undef, 'x-host-reset', 'router'],
+        [interface => undef, 'x-host-reset', 'interface'],
+    ) {
+        $apply->($case->[0], $case->[1]);
+        is_deeply($calls[-1], ['qom-set', path => '/machine/peripheral/thunderbolt1',
+            property => $case->[2], value => $case->[3]], "controller action $case->[0]");
+    }
+    my $before = scalar(@calls);
+    for my $case ([delay => 0], [delay => 60001], ['delay'], [clear => 1], ['invalid']) {
+        eval { $apply->(@$case) };
+        ok($@, 'reject invalid fault options');
+    }
+    is(scalar(@calls), $before, 'invalid actions did not reach QMP');
+    my $status = PVE::QemuServer::Thunderbolt::fault($live, { host => 'thunderbolt1' }, sub {
+        return 'act=drop' if $_[-1] eq 'x-reply-faults';
+        return 'rule0=7/1 dropped=3 delayed=4 pending=1 resets=router:2,interface:5 icm-mode=3';
+    }, 0);
+    is_deeply($status, { rule => 'act=drop', matched => 7, fired => 1, dropped => 3,
+        delayed => 4, pending => 1, router => 2, interface => 5 }, 'controller fault counters');
+}
+{
+    my $conf = {};
+    my $capture = sub { PVE::QemuServer::Thunderbolt::display_frame($conf, shift) };
+    eval { $capture->(undef) };
+    like($@, qr/No Thunderbolt display/, 'no capture without a monitor');
+    $conf->{thunderbolt1} = 'intel-adl,display-port=2';
+    eval { $capture->(sub { return '{"display":false}' }) };
+    like($@, qr/disconnected/, 'reject stale frames after disconnect');
+    my $tmp = File::Temp->newdir();
+    my $temp = Test::MockModule->new('File::Temp');
+    my $new = File::Temp->can('new');
+    $temp->mock(new => sub { my ($class, %opts) = @_; return $new->($class, %opts, DIR => "$tmp") });
+    my $path;
+    my $frame = $capture->(sub {
+        my ($op, %args) = @_;
+        if ($op eq 'qom-get') {
+            is($args{path}, '/machine/peripheral/thunderbolt1', 'selected controller');
+            return '{"display":true}';
+        }
+        $path = delete $args{filename};
+        is_deeply([$op, \%args], ['screendump', {device => 'vga', head => 1, format => 'png'}],
+            'capture only secondary head');
+        open(my $fh, '>', $path) or die $!;
+        print $fh 'png';
+        close($fh);
+    });
+    is($frame->{png}, 'cG5n', 'frame read back as base64');
+    ok(!-e $path, 'frame removed after read');
+    $conf->{thunderbolt0} = 'amd,display-port=1';
+    eval { $capture->(undef) };
+    like($@, qr/Only one/, 'reject competing monitor assignments');
+}
+{
+    my $profiles = PVE::QemuServer::Board::profiles();
+    for my $name (sort keys %$profiles) {
+        next unless $profiles->{$name}->{base} eq 'q35';
+        my $conf = { machine => $name, thunderbolt0 => 'tb3-titan-ridge', thunderbolt1 => 'intel-adl' };
+        my $board = PVE::QemuServer::Board::resolve($conf);
+        my $map = $board->{root_address};
+        my ($h, $d, $o) = PVE::QemuServer::Thunderbolt::topology($conf, {});
+        my @args = PVE::QemuServer::Thunderbolt::devices($h, $d, $o, undef, 1, 100, {}, $map);
+        my %seen;
+        my @duplicates;
+        for (@{$board->{devices}}, @args) {
+            next unless /,bus=pcie\.0,addr=(?:0x)?([0-9a-f]+)(?:\.(\d))?(?:,|$)/;
+            my $key = hex($1) . '.' . ($2 // 0);
+            push @duplicates, $key if $seen{$key}++;
+        }
+        is_deeply(\@duplicates, [], "$name: fixed devices and both controllers have distinct BDFs");
+        like(join("\n", @args), qr/id=thunderbolt0-root,bus=pcie\.0,addr=\Q$map->{thunderbolt0}\E,/,
+            "$name: discrete root uses assigned address");
+        like(join("\n", @args), qr/id=thunderbolt1,bus=pcie\.0,addr=\Q$map->{thunderbolt1}\E,/,
+            "$name: integrated NHI uses assigned address");
+    }
+    my $mini = { machine => 'azw-me-mini-v1-0', thunderbolt0 => 'tb3-titan-ridge', thunderbolt1 => 'amd' };
+    is_deeply(PVE::QemuServer::Board::resolve($mini)->{root_address},
+        { thunderbolt0 => '0x1c.7', thunderbolt1 => '0x1c.5' }, 'ME Mini retains free preferred function');
+    my $full = { %$mini, machine => 'azw-me-pro-s-4', hostpci15 => '00:02.0,pcie=1' };
+    my $map = PVE::QemuServer::Board::resolve($full)->{root_address};
+    is($map->{hostpci15}, '0x13', 'keep sparse passthrough address');
+    isnt($map->{thunderbolt0}, '0x13', 'fallback avoids passthrough');
+    $full->{"hostpci$_"} = '00:02.0,pcie=1' for 0 .. 15;
+    eval { PVE::QemuServer::Board::resolve($full) };
+    like($@, qr/no free PCIe root address/, 'exhaustion fails before starting QEMU');
+}
+{
+    my $conf = { machine => 'q35', vga => 'virtio', thunderbolt0 => 'tb3-titan-ridge' };
+    for my $mode (qw(1920x1080 1280x720 1024x768 1280x1024 1600x900 1080x1920)) {
+        my ($h, $d, $o) = PVE::QemuServer::Thunderbolt::topology(
+            { %$conf, thunderbolt0 => "tb3-titan-ridge,display-port=1,display-mode=$mode" }, {});
+        my ($arg) = grep { /^usb4-host,/ } PVE::QemuServer::Thunderbolt::devices($h, $d, $o, undef, 1);
+        is(($arg =~ /,display-mode=([0-9x]+)/)[0] // '1920x1080', $mode, "secondary mode $mode");
+    }
+    for my $bad ('display-mode=1280x720', 'display-port=1,display-mode=0x0') {
+        eval { PVE::QemuServer::Thunderbolt::topology({ %$conf, thunderbolt0 => "intel-adl,$bad" }, {}) };
+        ok($@, "reject $bad");
+    }
 }
 done_testing();

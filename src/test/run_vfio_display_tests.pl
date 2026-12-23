@@ -251,4 +251,71 @@ is(
     is_deeply(\@monitor, [], 'display updates and removal never send hotplug commands');
 }
 
+{
+    my $card = 'pcie=1,tb-dock=tbdock0,tb-slot=2';
+    my $vm = {
+        machine => 'q35',
+        thunderbolt0 => 'usb4-generic',
+        tbdock0 => 'host=thunderbolt0,port=1',
+        hostpci0 => "0000:01:00,$card,rombar=0,vendor-id=0x1234",
+        hostpci1 => 'mapping=gpu,pcie=1,tb-dock=tbdock0,tb-slot=1',
+        boot => 'order=hostpci0;hostpci1',
+    };
+    my $devices = [];
+    my (undef, undef, undef, $chosen) = PVE::QemuServer::PCI::print_hostpci_devices(
+        8006, $vm, $devices, {}, 0, 'x86_64', {}, 1,
+    );
+    is_deeply($devices, [], 'internal cards do not allocate mainboard root ports');
+    is_deeply($chosen->{hostpci0}->{dock_functions}, [
+        { host => '0000:01:00.0', id => 'hostpci0.0', rombar => '0',
+            'x-pci-vendor-id' => '0x1234' },
+        { host => '0000:01:00.1', id => 'hostpci0.1' },
+    ], 'keep every function, with overrides on the first');
+    is($chosen->{hostpci1}->{dock_functions}->[0]->{host}, '0000:00:02.0',
+        'mapped card uses the reserved alternative');
+    is_deeply(PVE::QemuServer::device_bootorder($vm), {}, 'do not boot through a dock');
+    for my $model (qw(usb4-generic tb3-titan-ridge tb3-alpine-ridge tb3-ice-lake)) {
+        my ($hosts, $docks, $order) = PVE::QemuServer::Thunderbolt::topology(
+            { %$vm, thunderbolt0 => $model }, {},
+        );
+        my @args = PVE::QemuServer::Thunderbolt::devices(
+            $hosts, $docks, $order, undef, 1, 8006, $chosen,
+        );
+        like(join(' ', @args), qr/x-pcie-slot1=.*hostpci1.*x-pcie-slot2=.*hostpci0\.1/,
+            "$model accepts both internal slots");
+    }
+    my $chain = {
+        %$vm,
+        tbdock3 => 'parent=tbdock0,port=1,disconnected=1',
+        hostpci1 => 'mapping=gpu,pcie=1,tb-dock=tbdock3,tb-slot=1',
+    };
+    my ($hosts, $docks, $order) = PVE::QemuServer::Thunderbolt::topology($chain, {});
+    my @ports = PVE::QemuServer::Thunderbolt::devices(
+        $hosts, $docks, $order, undef, 1, 8006, $chosen,
+    );
+    like(
+        join(' ', @ports),
+        qr/id=thunderbolt0-port1,\S*mem-reserve=256M,pref64-reserve=8G/,
+        'reserve both MMIO windows before connecting the child GPU',
+    );
+    like(
+        join(' ', @ports),
+        qr/id=thunderbolt0-port2,\S*mem-reserve=32M/,
+        'unrelated port keeps its default window',
+    );
+    for my $bad (
+        ["0000:00:02.7,$card", qr/already in use/],
+        ['0000:00:02.7,pcie=1,tb-slot=1', qr/specify both/],
+        ['0000:00:02.7,pcie=1,tb-dock=tbdock3,tb-slot=1', qr/missing Thunderbolt/],
+        ['0000:00:02.7,tb-dock=tbdock0,tb-slot=1', qr/requires pcie/],
+        ['0000:00:02.7,pcie=1,tb-dock=tbdock0,tb-slot=1,x-vga=1', qr/x-vga/],
+        ['0000:00:02.7,pcie=1,tb-dock=tbdock0,tb-slot=1,mdev=test', qr/mdev/],
+    ) {
+        eval { PVE::QemuServer::NVMe::validate_update($vm, { hostpci1 => $bad->[0] }, []) };
+        like($@, $bad->[1], "reject $bad->[0]");
+    }
+    eval { PVE::QemuServer::NVMe::validate_update($vm, {}, ['tbdock0']) };
+    like($@, qr/missing Thunderbolt/, 'prevent removal of a referenced dock');
+}
+
 done_testing();

@@ -27,6 +27,20 @@ our $MAX_HOSTPCI_DEVICES = 16;
 
 my $PCIRE = qr/(?:[a-f0-9]{4,}:)?[a-f0-9]{2}:[a-f0-9]{2}(?:\.[a-f0-9])?/;
 my $hostpci_fmt = {
+    'tb-dock' => {
+        type => 'string',
+        pattern => '^tbdock[0-3]$',
+        format_description => 'tbdockN',
+        optional => 1,
+        description => 'Connect this PCIe card to a Thunderbolt dock.',
+    },
+    'tb-slot' => {
+        type => 'integer',
+        minimum => 1,
+        maximum => 2,
+        optional => 1,
+        description => 'Internal PCIe slot on the selected Thunderbolt dock.',
+    },
     host => {
         default_key => 1,
         optional => 1,
@@ -657,7 +671,7 @@ sub choose_hostpci_devices {
 }
 
 sub print_hostpci_devices {
-    my ($vmid, $conf, $devices, $vga, $winversion, $arch, $bootorder, $dry_run) = @_;
+    my ($vmid, $conf, $devices, $vga, $winversion, $arch, $bootorder, $dry_run, $root_address) = @_;
 
     my $kvm_off = 0;
     my $gpu_passthrough = 0;
@@ -665,6 +679,23 @@ sub print_hostpci_devices {
 
     my $pciaddr;
     my $pci_devices = choose_hostpci_devices(parse_hostpci_devices($conf), $vmid, $dry_run);
+
+    # A VFIO group can use only one DMA address space. Each tunnel
+    # has its own DMA gate, shared by the two slots of a single dock.
+    my %groups;
+    for my $id (sort keys %$pci_devices) {
+        my $dev = $pci_devices->{$id};
+        next if $dev->{mdev};
+        my $bus = $dev->{'tb-dock'} // 'mainboard';
+        for my $function ($dev->{ids}->@*) {
+            my $group = $function->{iommugroup} // -1;
+            die "$id: Thunderbolt passthrough requires an IOMMU group\n"
+                if $dev->{'tb-dock'} && !$dry_run && $group < 0;
+            next if $group < 0;
+            my $other = $groups{$group} //= $bus;
+            die "$id: IOMMU group $group cannot span $other and $bus\n" if $other ne $bus;
+        }
+    }
 
     my $vfio_display = ($vga->{type} // '') eq 'mdev';
     if ($vfio_display) {
@@ -682,12 +713,36 @@ sub print_hostpci_devices {
         my $d = $pci_devices->{$id};
         next if !$d;
 
+        if ($d->{'tb-dock'}) {
+            die "$id: Thunderbolt passthrough supports up to eight functions\n"
+                if scalar($d->{ids}->@*) > 8;
+            die "$id: Thunderbolt passthrough does not support live migration\n"
+                if $d->{'live-migration-capable'};
+            my $functions = $d->{dock_functions} = [];
+            for my $device ($d->{ids}->@*) {
+                my $fn = scalar(@$functions);
+                my $props = {
+                    host => $device->{id},
+                    id => scalar($d->{ids}->@*) > 1 ? "$id.$fn" : $id,
+                };
+                if (!$fn) {
+                    $props->{rombar} = '0' if defined($d->{rombar}) && !$d->{rombar};
+                    $props->{romfile} = "/usr/share/kvm/$d->{romfile}" if $d->{romfile};
+                    for my $key (qw(vendor-id device-id sub-vendor-id sub-device-id)) {
+                        $props->{"x-pci-$key"} = "$d->{$key}" if defined($d->{$key});
+                    }
+                }
+                push @$functions, $props;
+            }
+            next;
+        }
+
         $legacy_igd = 1 if $d->{'legacy-igd'};
 
         if ($d->{pcie} && PVE::QemuServer::Machine::machine_type_is_custom($conf)) {
             # Keep the platform's eight fixed ports. Additional passthrough
             # ports use separate root slots, including sparse hostpci indices.
-            my $addr = sprintf('0x%x', 4 + $i);
+            my $addr = $root_address->{$id} // sprintf('0x%x', 4 + $i);
             my $chassis = 100 + $i;
             push @$devices, '-device',
                 "pcie-root-port,id=ich9-pcie-port-"

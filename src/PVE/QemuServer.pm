@@ -1699,6 +1699,9 @@ sub print_vga_device {
     my $vgamem_mb = $vga->{memory};
 
     my $max_outputs = '';
+    # A missed event-index kick can stall the retained display queue on S3 wake.
+    $max_outputs = ',max_outputs=2,event_idx=off,x-pcie-pm-no-soft-reset=on'
+        if !$id && PVE::QemuServer::Thunderbolt::display_port($conf);
     if ($qxlnum) {
         $type = $id || $vga->{type} eq 'qxl-pci' ? 'qxl' : 'qxl-vga';
 
@@ -3653,7 +3656,7 @@ sub config_to_command {
     # host pci device passthrough
     my ($kvm_off, $gpu_passthrough, $legacy_igd, $pci_devices) =
         PVE::QemuServer::PCI::print_hostpci_devices(
-            $vmid, $conf, $devices, $vga, $winversion, $arch, $bootorder, $dry_run,
+            $vmid, $conf, $devices, $vga, $winversion, $arch, $bootorder, $dry_run, $board->{root_address},
         );
 
     # usb devices
@@ -4112,6 +4115,8 @@ sub config_to_command {
                 $kvm_binary,
                 $dry_run,
                 $vmid,
+                $pci_devices,
+                $board->{root_address},
             );
         push @$devices, PVE::QemuServer::Thunderbolt::peer_devices($vmid, $conf, $tb_peers);
     }
@@ -4756,13 +4761,35 @@ my sub thunderbolt_update_dock_connection {
             value => $connected ? JSON::true : JSON::false,
         );
     }
-    return if $connected;
-
     # QEMU disconnects the whole subtree. Its PCIe endpoints can still be draining.
     my %subtree = ($id => 1);
     for my $dock_id (keys %$docks) {
         $subtree{$dock_id} = 1 if ($docks->{$dock_id}->{parent} // '') eq $id;
     }
+    for my $key (sort keys %subtree) {
+        my $node = $docks->{$key};
+        next if $connected && $key ne $id && $node->{disconnected};
+        next if $connected && $key eq $id && $node->{parent}
+            && $docks->{$node->{parent}}->{disconnected};
+        for my $card (values %{ $node->{cards} // {} }) {
+            my $ok;
+            for (0 .. 10) {
+                my $tree = mon_cmd($vmid, 'qom-list', path => '/machine/peripheral');
+                my $found = grep { $_->{name} =~ /^\Q$card\E(?:\.\d+)?$/ } @$tree;
+                if (!!$found == !!$connected) {
+                    $ok = 1;
+                    last;
+                }
+                sleep 1;
+            }
+            if (!$ok) {
+                mon_cmd($vmid, 'qom-set', path => $path, property => 'x-cable',
+                    value => $connected ? JSON::false : JSON::true);
+                die "$card: Thunderbolt passthrough connection failed on $key\n";
+            }
+        }
+    }
+    return if $connected;
     PVE::QemuConfig->foreach_volume(
         $conf,
         sub {
@@ -5658,6 +5685,7 @@ sub vmconfig_hotplug_pending {
                 if (defined($conf->{$opt})) {
                     thunderbolt_update_dock_connection($vmid, $conf, $opt, $dock);
                 } elsif ($dock->{active}) {
+                    die "skip\n" if $dock->{cards};
                     thunderbolt_check_port($vmid, $dock->{root}, $dock->{parent}, $dock->{port});
                     thunderbolt_check_dock_bridge($vmid, $dock->{parent}, $dock->{port});
                     thunderbolt_device_unplug($vmid, $opt);
@@ -9526,6 +9554,10 @@ sub device_bootorder {
             if (is_valid_drivename($dev) && $conf->{$dev}) {
                 my $drive = parse_drive($dev, $conf->{$dev});
                 next if $drive && ($drive->{disconnected} || $drive->{detached});
+            }
+            if ($dev =~ /^hostpci\d+$/ && $conf->{$dev}) {
+                my $pci = parse_property_string('pve-qm-hostpci', $conf->{$dev});
+                next if $pci->{'tb-dock'};
             }
             $bootorder->{$dev} = $i++;
         }

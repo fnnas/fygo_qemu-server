@@ -158,6 +158,47 @@ sub required_devices {
     return sort keys %models;
 }
 
+# Keep fixed functions and non-conflicting preferred addresses in place.
+# A fallback must not take another controller's preferred address.
+my sub assign_root_addresses {
+    my ($conf, $r, $used) = @_;
+    my @slots = map { "$_.0" } @{$r->{profile}->{pcieSlots} // [4 .. 19]};
+    my @requests;
+    for my $i (0 .. 15) {
+        my $id = "hostpci$i";
+        my $spec = $conf->{$id} // next;
+        next if $spec =~ /(?:^|,)tb-dock=/ || $spec !~ /(?:^|,)pcie=(?:1|on|yes|true)(?:,|$)/;
+        push @requests, [$id, (4 + $i) . '.0', \@slots];
+    }
+    # Only function zero on a board root port enables multifunction.
+    my @tb = reverse @slots;
+    unshift @tb, map { "28.$_" } reverse 1 .. 7 if $used->{'28.0'};
+    for my $i (0, 1) {
+        my $id = "thunderbolt$i";
+        next unless $conf->{$id};
+        push @requests, [$id, '28.' . (4 + $i), \@tb];
+    }
+    my %taken = %$used;
+    for my $request (@requests) {
+        my ($id, $preferred) = @$request;
+        next if $taken{$preferred};
+        next if $preferred =~ /^28\./ && !$used->{'28.0'};
+        $taken{$preferred} = 1;
+        $r->{root_address}->{$id} = $preferred;
+    }
+    for my $request (@requests) {
+        my ($id, undef, $pool) = @$request;
+        my $addr = $r->{root_address}->{$id};
+        if (!defined($addr)) {
+            ($addr) = grep { !$taken{$_} } @$pool;
+            die "$id: no free PCIe root address on this board\n" if !defined($addr);
+            $taken{$addr} = 1;
+        }
+        my ($slot, $fn) = split(/\./, $addr);
+        $r->{root_address}->{$id} = sprintf('0x%x', $slot) . ($fn ? ".$fn" : '');
+    }
+}
+
 sub resolve {
     my ($conf) = @_;
     my $board = profile($conf);
@@ -200,6 +241,23 @@ sub resolve {
         }
     }
     my %pages;
+    my (%preferred, %pci4_preferred);
+    for my $extra (@$extras) {
+        next unless ref($extra) eq 'HASH';
+        if (($extra->{type} // '') ne 'root-port') {
+            $pci4_preferred{$extra->{addr}} = 1 if defined($extra->{addr});
+            next;
+        }
+        $preferred{$extra->{addr}} = 1 if defined($extra->{addr});
+    }
+    if (!$custom && $q35) {
+        # Extra Q35 passthrough bridges use functions of slots 10 and 11.
+        for my $i (4 .. 15) {
+            my $spec = $conf->{"hostpci$i"} // next;
+            next if $spec =~ /(?:^|,)tb-dock=/ || $spec !~ /(?:^|,)pcie=(?:1|on|yes|true)(?:,|$)/;
+            $used{($i < 12 ? 16 : 17) . '.0'} = 1;
+        }
+    }
     my @all = (@{$profile->{devices}}, @$extras);
     die "board components are only supported on x86_64\n" if @all && ($conf->{arch} // 'x86_64') ne 'x86_64';
     for my $i (0 .. $#all) {
@@ -228,7 +286,14 @@ sub resolve {
         die "address $a conflicts with native USB\n" if $profile->{nativeUsb} && $a =~ /^1d\./;
         my ($slot, $fn) = split(/\./, $a);
         my $num = hex($slot);
-        die "occupied PCI address $a\n" if $used{"$num.$fn"}++ || ($num >= 4 && $num <= 19 && $conf->{'hostpci'.($num-4)});
+        if (!$fixed && $used{"$num.$fn"}) {
+            my @free = grep { !$used{"$_.0"} } @slots;
+            my ($next) = grep { !$preferred{sprintf('%x.0', $_)} } @free;
+            $num = $next // $free[0] // die "$id: no free PCIe root address on this board\n";
+            $a = sprintf('%x.0', $num);
+            $d->{addr} = $a;
+        }
+        die "occupied PCI address $a\n" if $used{"$num.$fn"}++;
         my $role = $d->{slot} // '';
         die "invalid or duplicate root port role\n" if $role !~ /^(?:nvme(?:[0-9]|1[0-5])|net\d{1,2}|asm\d+|fygo[-_a-zA-Z0-9]{1,32})\z/ || $r->{slots}->{$role};
         my $index = 1 + keys %roots;
@@ -293,8 +358,16 @@ sub resolve {
                 my $root = $q35 ? 'pcie.0' : 'pci.0';
                 $location = "bus=$root,addr=$addr";
             } else {
+                my @slots = expansion_slots();
                 die "invalid expansion PCI address\n"
-                    if !defined($addr) || !grep({ $_ eq $addr } expansion_slots()) || $used{"pci4.$addr"}++;
+                    if !defined($addr) || !grep({ $_ eq $addr } @slots);
+                if ($used{"pci4.$addr"}) {
+                    my @free = grep { !$used{"pci4.$_"} } @slots;
+                    ($addr) = grep { !$pci4_preferred{$_} } @free;
+                    $addr //= $free[0] // die "$id: no free PCI expansion address\n";
+                    $d->{addr} = $addr;
+                }
+                $used{"pci4.$addr"} = 1;
                 $location = "bus=pci.4,addr=$addr";
                 $r->{bridge} = 1;
             }
@@ -468,6 +541,7 @@ sub resolve {
         die "invalid button $name\n" if $type eq 'button' && !$d->{mask};
         die "invalid output $name\n" if $expected eq 'gpio' && $type ne 'button' && !$d->{write};
     }
+    assign_root_addresses($conf, $r, \%used) if $custom && $q35;
     return $r;
 }
 

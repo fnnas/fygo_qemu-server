@@ -57,6 +57,16 @@ like(join(' ', @{$plug->($root, $asm)->{devices}}), qr/bus=fygo0,addr=0/, 'PCIe 
 ok(!eval { $plug->($asm) }, 'no dangling endpoint');
 ok(!eval { $plug->($root, $asm, { type => 'qemu-xhci', id => 'fygo2', bus => 'fygo0' }) },
     'root port already occupied');
+my $extra_root = { %$root, id => 'fygoOther', slot => 'fygoOther' };
+my $roots = $plug->($root, $extra_root, { %$root, id => 'fygoNext', slot => 'fygoNext', addr => '5.0' });
+is($roots->{ids}->{fygoOther}->{addr}, '6.0', 'manual root avoids occupied and preferred addresses');
+is($roots->{ids}->{fygoNext}->{addr}, '5.0', 'later free preferred address is retained');
+my $with_pci = resolve({ machine => 'azw-me-mini-v1-0', components => pack_config([$root]),
+    hostpci0 => '00:02.0,pcie=1', hostpci1 => '00:03.0,pcie=1' });
+is($with_pci->{root_address}->{hostpci0}, '0x6', 'passthrough avoids the add-on root and hostpci1');
+my @slots = PVE::QemuServer::Board::expansion_slots();
+my $usb = $plug->(map { +{ type => 'qemu-xhci', id => "fygo$_", addr => $slots[0] } } 1 .. 2);
+is($usb->{ids}->{fygo2}->{addr}, $slots[1], 'second add-on avoids first PCI bridge address');
 my %live = ('fan2-rpm' => 222, 'temp1-mc' => 40000);
 my $fail = 1;
 my $qmp = sub {

@@ -4,6 +4,9 @@ use strict;
 use PVE::QemuServer::DiskHealth;
 use warnings;
 
+use JSON ();
+use File::Temp ();
+use MIME::Base64 ();
 use URI::Escape qw(uri_unescape);
 
 use PVE::AbstractConfig;
@@ -22,18 +25,125 @@ my %pcie_switch_model = (
 );
 
 # PCI identities of the two tunnel root ports, independent of the NHI.
-# Generic USB4 has no physical counterpart. fnOS 1.2.1200 also classifies
-# ASM4242's 1b21:2423 as internal, so use a Titan Ridge bridge ID for both.
+# Generic USB4 inherits the native QEMU PCIe root port identity.
 # Discrete Alpine/Titan Ridge switches already supply their own identities.
 my %tunnel_ids = (
-    'usb4-generic' => [qw(0x8086 0x15ea 0x15ea)],
     'intel-adl' => [qw(0x8086 0x466e 0x463f)],
-    'asm4242' => [qw(0x8086 0x15ea 0x15ea)],
+    'asm4242' => [qw(0x1b21 0x2423 0x2423)],
     'amd' => [qw(0x1022 0x14cd 0x14cd)],
     'tb3-ice-lake' => [qw(0x8086 0x8a1d 0x8a1f)],
 );
 
+my %link_modes = (gen3x2 => 0, gen2x2 => 1, gen3x1 => 2, gen2x1 => 3);
+
+sub display_port {
+    my ($conf) = @_;
+    my $selected;
+    for my $id (qw(thunderbolt0 thunderbolt1)) {
+        next if !defined($conf->{$id});
+        next if $conf->{$id} !~ /(?:^|,)display-port=0*[12](?:,|$)/;
+        die "Only one Thunderbolt secondary display is available\n" if $selected;
+        $selected = $id;
+    }
+    return $selected;
+}
+
+sub display_frame {
+    my ($conf, $qmp) = @_;
+    my $host = display_port($conf) or die "No Thunderbolt display configured\n";
+    my $state = JSON::decode_json($qmp->('qom-get', path => "/machine/peripheral/$host",
+        property => 'link-state'));
+    die "Thunderbolt display is disconnected\n" if !$state->{display};
+    my $file = File::Temp->new(DIR => '/run/qemu-server', SUFFIX => '.png');
+    $qmp->('screendump', device => 'vga', head => 1, format => 'png', filename => $file->filename);
+    local $/;
+    my $data = <$file>;
+    die "Missing Thunderbolt display image\n" if !$data;
+    return { png => MIME::Base64::encode_base64($data, '') };
+}
+
+sub fault {
+    my ($conf, $param, $qmp, $write) = @_;
+    my $host = $param->{host};
+    die "Thunderbolt controller not configured\n"
+        if !$host || $host !~ /^thunderbolt[01]$/ || !$conf->{$host};
+    my $path = "/machine/peripheral/$host";
+    if (!$write) {
+        my $rule = $qmp->('qom-get', path => $path, property => 'x-reply-faults');
+        my $state = $qmp->('qom-get', path => $path, property => 'x-reply-fault-state');
+        my %counts = $state =~ /\b(dropped|delayed|pending|router|interface)[=:](\d+)/g;
+        my ($matched, $fired) = $state =~ /\brule0=(\d+)\/(\d+)/;
+        return { rule => $rule, matched => int($matched // 0), fired => int($fired // 0),
+            map { $_ => int($counts{$_}) } keys %counts };
+    }
+    my ($action, $delay) = $param->@{qw(action delay)};
+    die "Delay is only valid for a delayed reply\n" if defined($delay) && $action ne 'delay';
+    my %rules = (drop => 'act=drop', clear => '');
+    if ($action eq 'delay') {
+        die "Expected a delay of 1 to 60000 ms\n"
+            if !defined($delay) || $delay !~ /\A[0-9]+\z/ || $delay < 1 || $delay > 60000;
+        $rules{delay} = "act=delay delay=$delay";
+    }
+    if ($action eq 'router' || $action eq 'interface') {
+        $qmp->('qom-set', path => $path, property => 'x-host-reset', value => $action);
+    } elsif (exists($rules{$action})) {
+        $qmp->('qom-set', path => $path, property => 'x-reply-faults', value => $rules{$action});
+    } else {
+        die "Unknown Thunderbolt fault action\n";
+    }
+    return undef;
+}
+
+sub runtime {
+    my ($conf, $param, $qmp, $write) = @_;
+    my $result = {};
+    for my $host (sort grep { /^thunderbolt[01]$/ } keys %$conf) {
+        next if $write && $param->{host} ne $host;
+        my $path = "/machine/peripheral/$host";
+        if ($write) {
+            my $mode = $param->{mode};
+            my $value = $link_modes{$mode} // $mode;
+            $qmp->('qom-set', path => $path, property => 'link-control',
+                value => "$param->{port}:$value");
+            return undef;
+        }
+        my $state = JSON::decode_json($qmp->('qom-get', path => $path, property => 'link-state'));
+        my $events = $state->{events} // [];
+        $state->{oldest} = @$events ? $events->[0]->{seq} : 0;
+        $state->{latest} = @$events ? $events->[-1]->{seq} : 0;
+        $state->{events} = [grep { $_->{seq} > ($param->{after} // 0) } @$events];
+        splice($state->{events}->@*, $param->{limit}) if $param->{limit}
+            && $state->{events}->@* > $param->{limit};
+        $result->{$host} = $state;
+    }
+    die "Thunderbolt controller not configured\n" if $write;
+    return $result;
+}
+
+my $uuid = '[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}';
 my $host_format = {
+    authorization => {
+        type => 'string', optional => 1, enum => [qw(default user acl)],
+        description => 'Default firmware behavior, manual approval, or preboot ACL.',
+    },
+    'boot-acl' => {
+        type => 'string', optional => 1, pattern => "^$uuid(?:;$uuid){0,15}\$",
+        format_description => 'uuid-list',
+        description => 'Up to 16 device UUIDs separated by semicolons.',
+    },
+    'display-mode' => {
+        type => 'string', optional => 1,
+        enum => [qw(1920x1080 1280x720 1024x768 1280x1024 1600x900 1080x1920)],
+        description => 'Preferred resolution of the secondary VirtIO-GPU monitor.',
+    },
+    'display-port' => {
+        type => 'integer', minimum => 1, maximum => 2, optional => 1,
+        description => 'Port for a secondary VirtIO-GPU monitor.',
+    },
+    (map { ("port$_" => {
+        type => 'string', optional => 1, enum => [qw(gen3x2 gen2x2 gen3x1 gen2x1)],
+        description => "Initial link capabilities of Thunderbolt port $_.",
+    }) } 1 .. 2),
     model => {
         type => 'string',
         enum =>
@@ -139,11 +249,29 @@ sub config_descriptions {
 
 sub topology {
     my ($conf, $drives) = @_;
+    if (display_port($conf)) {
+        my $vga = PVE::QemuServer::parse_vga($conf->{vga});
+        die "Thunderbolt display requires VirtIO-GPU\n"
+            if ($vga->{type} // '') !~ /^virtio(?:-gl|-gpu(?:-gl)?-pci)?$/;
+    }
     my ($hosts, $docks, $ports, $peers) = ({}, {}, {}, {});
     for my $id (sort keys %$conf) {
         next if !defined($conf->{$id});
         if ($id =~ /^thunderbolt[01]$/) {
             $hosts->{$id} = parse_property_string($host_format, $conf->{$id});
+            my $ctrl = $hosts->{$id};
+            die "$id: display-mode requires display-port\n"
+                if $ctrl->{'display-mode'} && !$ctrl->{'display-port'};
+            my $auth = $ctrl->{authorization} // 'default';
+            die "$id: Ice Lake requires firmware-managed approval\n"
+                if $auth ne 'default' && $ctrl->{model} eq 'tb3-ice-lake';
+            die "$id: boot ACL requires Alpine Ridge or Titan Ridge and a UUID list\n"
+                if $auth eq 'acl' && (!$ctrl->{'boot-acl'} || $ctrl->{model} !~ /^tb3-/);
+            die "$id: boot ACL requires ACL authorization\n"
+                if $auth ne 'acl' && defined($ctrl->{'boot-acl'});
+            die "$id: Alpine Ridge has only port 1\n"
+                if $hosts->{$id}->{model} eq 'tb3-alpine-ridge'
+                && (defined($hosts->{$id}->{port2}) || ($hosts->{$id}->{'display-port'} // 0) == 2);
         } elsif ($id =~ /^tbdock[0-3]$/) {
             $docks->{$id} = parse_property_string($dock_format, $conf->{$id});
         } elsif ($id =~ /^tbpeer[0-3]$/) {
@@ -213,6 +341,28 @@ sub topology {
             if $port > 1 && $hosts->{$host}->{model} eq 'tb3-alpine-ridge';
         die "$id: Thunderbolt port $host/$port is already occupied\n"
             if $ports->{$host}->{$port}++;
+    }
+
+    # Parse only the config here. Resource mappings are resolved once,
+    # by PCI::choose_hostpci_devices on the node starting the VM.
+    for my $id (sort grep { /^hostpci\d+$/ && defined($conf->{$_}) } keys %$conf) {
+        my $pci = parse_property_string('pve-qm-hostpci', $conf->{$id});
+        my ($dock_id, $slot) = $pci->@{qw(tb-dock tb-slot)};
+        next if !$dock_id && !defined($slot);
+        die "$id: specify both tb-dock and tb-slot\n" if !$dock_id || !defined($slot);
+        my $dock = $docks->{$dock_id} or die "$id: missing Thunderbolt dock '$dock_id'\n";
+        die "$id: Thunderbolt passthrough requires pcie=1\n" if !$pci->{pcie};
+        die "$id: Thunderbolt does not support guest vIOMMU\n"
+            if ($conf->{machine} // '') =~ /(?:^|,)viommu=/;
+        for my $key (qw(mdev legacy-igd x-vga display ramfb)) {
+            die "$id: Thunderbolt passthrough does not support $key\n" if $pci->{$key};
+        }
+        die "$id: $dock_id PCIe slot $slot already in use\n" if $dock->{cards}->{$slot};
+        $dock->{cards}->{$slot} = $id;
+        my $outer = $dock->{parent} ? $docks->{$dock->{parent}} : $dock;
+        $outer->{card_branch} = 1;
+        $outer->{chained_card} = 1 if $dock->{parent};
+        $outer->{needs_window} = 1 if $dock->{parent} || $outer->{disconnected};
     }
 
     for my $id (sort keys %$drives) {
@@ -333,13 +483,21 @@ my sub print_nvme_properties {
 }
 
 sub dock_device {
-    my ($id, $dock, $nvme_hotplug) = @_;
+    my ($id, $dock, $nvme_hotplug, $pci_devices) = @_;
     my $spec = "usb4-device,id=$id,bus=$dock->{root}.0,port=$dock->{port},dock=on"
         . ",downstream-ports=$dock->{downstream_ports}";
     $spec .= ",parent=$dock->{parent}" if $dock->{parent};
     $spec .= ',x-cable=off' if $dock->{disconnected};
     my $serial = ($dock->{serial} // $id) =~ s/,/,,/gr;
     $spec .= ",serial=$serial";
+    for my $slot (sort keys %{ $dock->{cards} // {} }) {
+        my $card = $dock->{cards}->{$slot};
+        my $functions = $pci_devices->{$card}->{dock_functions}
+            or die "$card: missing resolved PCIe functions for $id\n";
+        my $json = JSON->new->ascii->canonical->encode($functions);
+        $json =~ s/,/,,/g;
+        $spec .= ",x-pcie-slot$slot=$json";
+    }
     if (my $disk = $dock->{drive_id}) {
         $spec .= print_nvme_properties($dock->{nvme_properties} // {});
         if ($nvme_hotplug) {
@@ -361,18 +519,20 @@ sub disk_device {
 }
 
 my sub discrete_controller_switch {
-    my ($host, $index, $type, $ports) = @_;
+    my ($host, $index, $type, $ports, $reserve, $card_ports, $addr) = @_;
     my $root = "$host-root";
     my $switch = "$host-switch";
-    my $addr = sprintf('0x1c.%d', 4 + $index);
     # Keep these chassis IDs outside the range used by the standalone tunnel root ports.
     my $chassis = 235 + 5 * $index;
     my @devices = (
         "usb4-tunnel-port,id=$root,bus=pcie.0,addr=$addr,chassis=$chassis"
-            . ',bus-reserve=32,mem-reserve=32M,usb4-dvsec=off',
+            . ",$reserve,usb4-dvsec=off",
         "$type-usp,id=$switch,bus=$root,addr=0",
-        "$type-dsp,id=$host-nhi,bus=$switch,addr=0,chassis=" . ($chassis + 1) . ',slot=0',
-        "$type-dsp,id=$host-xhci-port,bus=$switch,addr=2,chassis=" . ($chassis + 2) . ',slot=2',
+        # Both functions are soldered onto the switch. Native hotplug here
+        # makes Linux remove the NHI while resuming the external tunnels.
+        "$type-dsp,id=$host-nhi,bus=$switch,addr=0,chassis=" . ($chassis + 1) . ',slot=0,hotplug=off',
+        "$type-dsp,id=$host-xhci-port,bus=$switch,addr=2,chassis="
+            . ($chassis + 2) . ',slot=2,hotplug=off',
         "$type-xhci,id=$host-xhci,bus=$host-xhci-port,addr=0",
     );
     for my $port (1 .. $ports) {
@@ -380,13 +540,14 @@ my sub discrete_controller_switch {
         push @devices,
             "$type-tunnel-dsp,id=$host-port$port,bus=$switch,addr=$slot,chassis="
             . ($chassis + 2 + $port)
-            . ",slot=$slot,usb4-port=$port";
+            . ",slot=$slot,usb4-port=$port"
+            . ($card_ports->{$port} ? ',x-reserve-for-card=on' : '');
     }
     return map { ('-device', $_) } @devices;
 }
 
 sub devices {
-    my ($hosts, $docks, $order, $binary, $dry_run, $vmid) = @_;
+    my ($hosts, $docks, $order, $binary, $dry_run, $vmid, $pci_devices, $root_address) = @_;
     return () if !keys %$hosts;
     my @active_docks = grep { $_->{active} } values %$docks;
     my $can_reserve_dock = $dry_run;
@@ -404,6 +565,7 @@ sub devices {
         };
         die "Could not query the QEMU device list ($binary): $@" if $@;
         my %required = map { $_ => 1 } qw(usb4-host usb4-device usb4-tunnel-port);
+        $required{'vfio-pci'} = 1 if grep { $_->{cards} } @active_docks;
         for my $host (values %$hosts) {
             my $type = $pcie_switch_model{ $host->{model} } or next;
             $required{"$type-$_"} = 1 for qw(usp dsp tunnel-dsp xhci);
@@ -425,6 +587,9 @@ sub devices {
             if !$can_reserve_dock && grep { $_->{parent} } @active_docks;
         my %nvme_properties;
         for my $dock (@active_docks) {
+            for my $slot (keys %{ $dock->{cards} // {} }) {
+                $nvme_properties{"x-pcie-slot$slot"} = 1;
+            }
             $nvme_properties{$_} = 1 for keys %{ $dock->{nvme_properties} // {} };
             next if !$dock->{downstream_ports};
             for my $disk (values %{ $dock->{disks} // {} }) {
@@ -444,7 +609,7 @@ sub devices {
             };
             %properties = () if $@;
             my @missing = grep { !$properties{$_} } sort keys %nvme_properties;
-            die "Thunderbolt NVMe settings require QEMU support for usb4-device: "
+            die "Thunderbolt device settings require QEMU support for usb4-device: "
                 . join(', ', @missing) . "\n" if @missing;
             $nvme_hotplug = $properties{'x-dock-nvme-hotplug'};
             die "Disconnected Thunderbolt docks require QEMU support for usb4-device.x-cable\n"
@@ -458,21 +623,43 @@ sub devices {
         my ($index) = $host =~ /(\d+)$/;
         my $model = $hosts->{$host}->{model};
         my $ports = $model eq 'tb3-alpine-ridge' ? 1 : 2;
-        my $addr = sprintf('0x1c.%d', 4 + $index);
+        my %card_ports = map { $_->{port} => 1 }
+            grep { $_->{root} eq $host && $_->{card_branch} } @active_docks;
+        my $has_cards = keys %card_ports;
+        my $reserve = $has_cards
+            ? 'bus-reserve=40,mem-reserve=128M,pref64-reserve=2G,io-reserve=4K'
+            : 'bus-reserve=32,mem-reserve=32M';
+        my $addr = $root_address->{$host} // sprintf('0x1c.%d', 4 + $index);
         my $switch_type = $pcie_switch_model{$model};
         my $placement = $switch_type ? "bus=$host-nhi,addr=0" : "bus=pcie.0,addr=$addr";
         my $spec = "usb4-host,id=$host,$placement,ports=$ports";
+        my $display = $hosts->{$host}->{'display-port'};
+        $spec .= ",display-port=$display" if $display;
+        my $mode = $hosts->{$host}->{'display-mode'};
+        $spec .= ",display-mode=$mode" if $display && $mode && $mode ne '1920x1080';
+        for my $i (1 .. $ports) {
+            my $mode = $hosts->{$host}->{"port$i"} // next;
+            $spec .= ",port$i-mode=$link_modes{$mode}";
+        }
         $spec .= sprintf(',uuid=%08x-5442-400%d-8000-564d54420000', $vmid, $index)
             if defined($vmid);
+        my $auth = $hosts->{$host}->{authorization} // 'default';
+        my $security = $auth eq 'default' ? 'none' : 'user';
+        my $preos = $auth eq 'default' ? 'on' : 'off';
         $spec .=
             $model =~ /^tb3-/
-            ? ",profile=$model,security=none"
-            : ",profile=usb4-generic,preos-cm=on,host-model="
+            ? ",profile=$model,security=$security"
+            : ",profile=usb4-generic,preos-cm=$preos,host-model="
             . ($model eq 'usb4-generic' ? 'minimal' : $model);
+        $spec .= ',preboot=on,preboot-acl-only=on,boot-acl=' . $hosts->{$host}->{'boot-acl'}
+            if $auth eq 'acl';
+        # Keep the dock visible while waiting for manual approval. PVE
+        # has no USB fallback target for this tunnel.
+        $spec .= ',usb-fallback-ms=0' if $switch_type && $auth ne 'default';
 
         if ($switch_type) {
             $spec .= ',power=always';
-            push @devices, discrete_controller_switch($host, $index, $switch_type, $ports);
+            push @devices, discrete_controller_switch($host, $index, $switch_type, $ports, $reserve, \%card_ports, $addr);
         }
         for my $port (1 .. $ports) {
             my $target = "$host-port$port";
@@ -483,14 +670,23 @@ sub devices {
             my $chassis = 230 + 2 * $index + $port;
             my ($dock) =
                 grep { ($_->{host} // '') eq $host && $_->{port} == $port } @active_docks;
-            my ($vendor, $device) = $tunnel_ids{$model}->@[0, $port];
+            my $identity = $tunnel_ids{$model};
+            # Linux divides both MMIO windows between hotplug ports
+            # on re-enumeration, before detecting a chained GPU.
+            my $window = $card_ports{$port} ? $reserve : 'bus-reserve=32,mem-reserve=32M';
+            $window = 'bus-reserve=40,mem-reserve=256M,pref64-reserve=8G,io-reserve=16K'
+                if $dock && $dock->{chained_card};
             my $tunnel =
                 "usb4-tunnel-port,id=$target,bus=pcie.0,addr=0x1f.$function,chassis=$chassis"
-                . ",bus-reserve=32,mem-reserve=32M,usb4-port=$port"
-                . ",board-vendor=$vendor,board-device=$device";
+                . ",$window,usb4-port=$port";
+            # SeaBIOS reads the reservation capability only on the QEMU
+            # root port. An empty or chained card path needs it at POST.
+            $tunnel .= ",board-vendor=$identity->[0],board-device=$identity->[$port]"
+                if $identity && $auth eq 'default' && (!$dock || !$dock->{needs_window});
             # Preserve the cold-plug behavior of existing integrated disks.
             $tunnel .= ',x-force-tunnel=on'
-                if $dock && !$dock->{disconnected} && ($dock->{drive_id} || $model =~ /^tb3-/);
+                if $auth eq 'default' && $dock && !$dock->{disconnected}
+                && ($dock->{drive_id} || $model =~ /^tb3-/);
             push @devices, '-device', $tunnel;
         }
         push @devices, '-device', $spec;
@@ -499,7 +695,7 @@ sub devices {
     for my $id (@$order) {
         my $dock = $docks->{$id};
         next if !$dock->{active};
-        push @devices, '-device', dock_device($id, $dock, $nvme_hotplug);
+        push @devices, '-device', dock_device($id, $dock, $nvme_hotplug, $pci_devices);
         next if !$dock->{downstream_ports};
         for my $port (sort keys %{ $dock->{disks} // {} }) {
             my $disk = $dock->{disks}->{$port};
