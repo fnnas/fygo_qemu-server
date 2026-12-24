@@ -638,7 +638,7 @@ sub check_and_pin_machine_string {
 # disable s3/s4 by default for 9.2+pve1 machine types
 # returns an arrayref of cmdline options for qemu or undef
 sub get_power_state_flags {
-    my ($machine_conf, $arch, $version_guard) = @_;
+    my ($machine_conf, $arch, $version_guard, $has_wireless) = @_;
 
     my $machine = $machine_conf->{type} || default_machine_for_arch($arch);
 
@@ -661,6 +661,10 @@ sub get_power_state_flags {
     # they're enabled by default in QEMU, so only add the flags to disable them
     if (!$s3) {
         push $options->@*, '-global', "${object}.disable_s3=1";
+    } elsif ($has_wireless && $object eq 'ICH9-LPC') {
+        # SeaBIOS may return from wireless S3 without restoring PMBASE.
+        # Keep the ACPI power button and shutdown ports available on resume.
+        push $options->@*, '-global', 'ICH9-LPC.x-s3-keep-pmbase=on';
     }
     if (!$s4) {
         push $options->@*, '-global', "${object}.disable_s4=1";

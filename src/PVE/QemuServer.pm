@@ -4185,8 +4185,10 @@ sub config_to_command {
     if (!$kvm) {
         push @$machineFlags, 'accel=tcg';
     }
-    my $power_state_flags =
-        PVE::QemuServer::Machine::get_power_state_flags($machine_conf, $arch, $version_guard);
+    my $has_wireless = grep { defined($conf->{"wlan$_"}) } 0 .. 3;
+    my $power_state_flags = PVE::QemuServer::Machine::get_power_state_flags(
+        $machine_conf, $arch, $version_guard, $has_wireless,
+    );
     push $cmd->@*, $power_state_flags->@* if defined($power_state_flags);
 
     push @$machineFlags, 'smm=off' if should_disable_smm($conf, $vga, $machine_type);
@@ -5658,6 +5660,11 @@ sub vmconfig_hotplug_pending {
                 my $new = PVE::QemuServer::Wireless::parse($value);
                 for my $k (qw(family chip bridge macaddr tag bluetooth group)) {
                     die "skip\n" if ($old->{$k} // '') ne ($new->{$k} // '');
+                }
+                # Runtime radio overrides do not replace QEMU's restore target.
+                # Stage the entire change before applying any hotspot or rate edits.
+                for my $k (qw(wake-rx), keys %{PVE::QemuServer::Wireless::profile_schema()}) {
+                    die "skip\n" if ($old->{$k} // 0) != ($new->{$k} // 0);
                 }
                 if (($old->{air} // '') ne ($new->{air} // '')) {
                     mon_cmd($vmid, 'qom-set', path => "/machine/peripheral/$opt",

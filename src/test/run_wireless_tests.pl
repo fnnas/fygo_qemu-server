@@ -2,10 +2,11 @@ use strict;
 use warnings;
 use utf8;
 use Test::More;
+use Test::MockModule;
+use PVE::QemuServer;
 use JSON qw(encode_json decode_json);
 use MIME::Base64 qw(encode_base64);
 use Encode qw(encode_utf8);
-use PVE::QemuServer::Board;
 use PVE::QemuServer::Wireless;
 
 my $base = 'family=rtw88,bridge=vmbr0,chip=';
@@ -42,6 +43,11 @@ for my $type (sort keys %types) {
         my $dev = decode_json(pop @args);
         is($dev->{driver}, "rtw88-$type", "$chip transport");
         is($dev->{chip}, $chip, "$chip identity");
+        my $peer = $chip =~ /^881/ ? undef : $type eq 'sdio'
+            ? '/chardevs/bt-wlan3' : '/machine/peripheral/bt-wlan3';
+        is($dev->{'bt-peer'}, $peer, "$chip coexistence peer");
+        ok(!exists($dev->{'wake-rx'}), "$chip suspend receive defaults off");
+        ok(!exists($dev->{'radio-profile'}), "$chip radio defaults");
         my $aps = decode_json($dev->{air});
         is(scalar(@$aps), $chip =~ /^8723/ ? 6 : 12, "$chip bands");
         like(join(' ', @args), qr/ifname=tap100i83,/, "$chip unique TAP");
@@ -148,4 +154,61 @@ my $secure = { wlan0 => config({ %$ap, security => 'wpa2', password => 'rtw-test
 my @private = PVE::QemuServer::Wireless::devices(666, $secure, 1);
 ok(!grep(/rtw-test-password/, @private), 'no custom password in command arguments');
 ok(decode_json($private[-1])->{'air-file'}, 'private file for custom password');
+my $radio = { wlan0 => "${base}8822ce,wake-rx=1,interference=20,rx-loss=100,coex-rate=15" };
+my @boot = PVE::QemuServer::Wireless::devices(100, $radio, 1);
+ok(decode_json($boot[-1])->{'wake-rx'}, 'explicit WoWLAN receive');
+my $profile = decode_json(decode_json($boot[-1])->{'radio-profile'});
+is_deeply($profile, { interference => 20, 'rx-loss' => 100, 'tx-loss' => 0, 'coex-rate' => 15 },
+    'boot preset with zero defaults');
+my $value;
+my $monitor = sub {
+    my ($op, %args) = @_;
+    is($args{path}, '/machine/peripheral/wlan0', 'target only selected adapter');
+    is($args{property}, 'radio-profile', 'radio QOM property');
+    return $value = $args{value} if $op eq 'qom-set';
+    return $value;
+};
+my $call = sub { PVE::QemuServer::Wireless::radio($radio, { adapter => 'wlan0', %{$_[0]} }, $monitor, $_[1]) };
+$call->($profile, 1);
+is_deeply($call->({}, 0), $profile, 'runtime profile round trip');
+$call->({ restore => 1 }, 1);
+is($value, 'restore', 'restore startup values');
+for my $bad ({}, { 'rx-loss' => 20 }, { %$profile, restore => 1 }, { adapter => 'wlan1', restore => 1 }) {
+    ok(!eval { $call->($bad, 1); 1 }, 'reject incomplete or conflicting updates');
+}
+my @wake;
+PVE::QemuServer::Wireless::radio($radio, { adapter => 'wlan0', event => 'magic' },
+    sub { @wake = @_ }, 1);
+is_deeply(\@wake, ['qom-set', path => '/machine/peripheral/wlan0', property => 'wake-event',
+    value => 'magic'], 'wake targets only the requested device');
+{
+    my $qemu = Test::MockModule->new('PVE::QemuServer');
+    my $config = Test::MockModule->new('PVE::QemuConfig');
+    my $cgroup = Test::MockModule->new('PVE::QemuServer::CGroup');
+    $config->mock(write_config => sub { });
+    $cgroup->mock(new => sub { return bless {}, 'PVE::QemuServer::CGroup'; });
+    my @writes;
+    $qemu->mock(mon_cmd => sub { push @writes, [@_]; });
+    my $nic = "${base}8822ce";
+    for my $key (qw(interference rx-loss tx-loss coex-rate wake-rx)) {
+        for my $pair ([$nic, "$nic,$key=1,air=W10="], ["$nic,$key=1", $nic]) {
+            my ($old, $next) = @$pair;
+            my $conf = { wlan0 => $old, pending => { wlan0 => $next } };
+            my $errors = {};
+            PVE::QemuServer::vmconfig_hotplug_pending(8006, $conf, {}, undef, $errors);
+            is_deeply($errors, {}, "$key can be staged");
+            is($conf->{wlan0}, $old, "$key preserves running config");
+            is($conf->{pending}->{wlan0}, $next, "$key waits for cold boot");
+        }
+    }
+    is_deeply(\@writes, [], 'staged updates do not partially replace hotspots');
+    my $next = "$nic,interference=0,wake-rx=0,air=W10=";
+    my $conf = { wlan0 => $nic, pending => { wlan0 => $next } };
+    my $errors = {};
+    PVE::QemuServer::vmconfig_hotplug_pending(8006, $conf, {}, undef, $errors);
+    is_deeply($errors, {}, 'equivalent defaults allow online hotspot updates');
+    is($conf->{wlan0}, $next, 'live update is recorded');
+    is_deeply(\@writes, [[8006, 'qom-set', path => '/machine/peripheral/wlan0',
+        property => 'air', value => '[]']], 'only the live hotspot list is changed');
+}
 done_testing();
