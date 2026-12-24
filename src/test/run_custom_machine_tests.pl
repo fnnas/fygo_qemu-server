@@ -82,6 +82,24 @@ is_deeply(
     'power flags address the Q35 LPC',
 );
 
+for my $test (
+    ['q35', 1, 1, 1],
+    [$type, 1, 1, 1],
+    ['q35', 0, 1, 0],
+    ['q35', 1, 0, 0],
+    ['pc', 1, 1, 0],
+) {
+    my ($machine, $s3, $wireless, $expected) = @$test;
+    my $flags = PVE::QemuServer::Machine::get_power_state_flags(
+        { type => $machine, 'enable-s3' => $s3 }, 'x86_64', sub { return 1; }, $wireless,
+    );
+    is(
+        scalar(grep { $_ eq 'ICH9-LPC.x-s3-keep-pmbase=on' } @$flags),
+        $expected,
+        "$machine preserve PMBASE with S3=$s3 wireless=$wireless",
+    );
+}
+
 my $filename = '/etc/pve/qemu-server/8006.conf';
 for my $name (sort keys %{PVE::QemuServer::Board::profiles()}) {
     my $vm = { machine => $name, cpu => 'host', ostype => 'l26' };

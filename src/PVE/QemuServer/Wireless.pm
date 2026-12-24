@@ -15,7 +15,43 @@ my @chips = qw(8822ce 8822be 8812ae 8821ae 8814ae 8821ce 8723de
     8811au 8811cu 8812au 8812bu 8812cu 8814au 8821au 8821cu 8822bu 8822cu 8723du
     8822cs 8822bs 8821cs 8723ds 8723bs 8723cs);
 
+my %profile = (
+    map { $_ => { type => 'integer', minimum => 0, maximum => 100,
+        optional => 1, description => 'Per-adapter packet loss in percent.' } }
+        qw(interference rx-loss tx-loss)
+);
+$profile{'coex-rate'} = { type => 'integer', minimum => 0, maximum => 1000000,
+    optional => 1, description => 'Busy 2.4 GHz coexistence limit in kbit/s per direction.' };
+
+sub profile_schema {
+    return { map { $_ => { %{$profile{$_}} } } keys %profile };
+}
+
+sub profile_json {
+    my ($net) = @_;
+    return JSON->new->canonical->encode({ map { $_ => int($net->{$_} // 0) } keys %profile });
+}
+
+sub radio {
+    my ($conf, $param, $qmp, $write) = @_;
+    my $id = $param->{adapter};
+    raise_param_exc({ adapter => 'wireless adapter not configured' }) if !$conf->{$id};
+    if ($write && defined($param->{event})) {
+        $qmp->('qom-set', path => "/machine/peripheral/$id", property => 'wake-event',
+            value => $param->{event});
+        return undef;
+    }
+    my @args = (path => "/machine/peripheral/$id", property => 'radio-profile');
+    return decode_json($qmp->('qom-get', @args)) if !$write;
+    my @given = grep { defined($param->{$_}) } keys %profile;
+    raise_param_exc({ adapter => 'supply all radio settings or restore' })
+        if $param->{restore} ? scalar(@given) : scalar(@given) != scalar(keys %profile);
+    $qmp->('qom-set', @args, value => $param->{restore} ? 'restore' : profile_json($param));
+    return undef;
+}
+
 my $format = {
+    %profile,
     family => { type => 'string', enum => ['rtw88'], description => 'Wireless adapter family.' },
     chip => { type => 'string', enum => \@chips, description => 'Realtek chipset and transport.' },
     bridge => get_standard_option('pve-bridge-id'),
@@ -24,6 +60,10 @@ my $format = {
         description => 'Node-local radio group for guest-hosted access points.' },
     tag => { type => 'integer', minimum => 1, maximum => 4094, optional => 1, description => 'VLAN tag.' },
     rate => { type => 'number', minimum => 0, optional => 1, description => 'Rate limit in MB/s.' },
+    'wake-rx' => {
+        type => 'boolean', optional => 1, default => 0,
+        description => 'Allow armed WoWLAN packet filters to receive traffic during S3.',
+    },
     bluetooth => { type => 'boolean', optional => 1, description => 'Enable the Bluetooth companion on combo adapters.' },
     air => {
         type => 'string', optional => 1, maxLength => 16384,
@@ -131,6 +171,7 @@ sub devices {
         my $dev = {
             driver => "rtw88-$type", id => $id, chip => "$net->{chip}", netdev => "net-$id",
         };
+        $dev->{'radio-profile'} = profile_json($net) if grep { $net->{$_} } keys %profile;
         my $aps = air($net);
         my $json = JSON->new->canonical->utf8->encode($aps);
         if (grep { defined($_->{password}) } @$aps) {
@@ -140,12 +181,16 @@ sub devices {
         } else {
             $dev->{air} = Encode::decode_utf8($json);
         }
+        # Preserve normal QEMU suspend behaviour unless explicitly enabled.
+        $dev->{'wake-rx'} = JSON::true if $net->{'wake-rx'};
         $dev->{group} = "$net->{group}" if defined($net->{group});
         $dev->{mac} = $net->{macaddr} if $net->{macaddr};
         if (($type eq 'usb' || ($net->{bluetooth} && $type ne 'sdio')) && !$usb++) {
             push @args, '-device', 'qemu-xhci,id=wlan-xhci,p2=8,p3=8,bus=pci.2,addr=0x1d';
         }
         if ($net->{bluetooth}) {
+            $dev->{'bt-peer'} = $type eq 'sdio'
+                ? "/chardevs/bt-$id" : "/machine/peripheral/bt-$id";
             my $dir = '/var/lib/qemu-server/rtw88';
             if (!$dry_run && !-d $dir) {
                 make_path($dir, { mode => 0700 });

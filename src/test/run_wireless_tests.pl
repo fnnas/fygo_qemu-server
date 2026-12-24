@@ -19,6 +19,11 @@ for my $type (sort keys %types) {
         my $dev = decode_json(pop @args);
         is($dev->{driver}, "rtw88-$type", "$chip transport");
         is($dev->{chip}, $chip, "$chip identity");
+        my $peer = $chip =~ /^881/ ? undef : $type eq 'sdio'
+            ? '/chardevs/bt-wlan3' : '/machine/peripheral/bt-wlan3';
+        is($dev->{'bt-peer'}, $peer, "$chip coexistence peer");
+        ok(!exists($dev->{'wake-rx'}), "$chip suspend receive defaults off");
+        ok(!exists($dev->{'radio-profile'}), "$chip radio defaults");
         my $aps = decode_json($dev->{air});
         is(scalar(@$aps), $chip =~ /^8723/ ? 6 : 12, "$chip bands");
         like(join(' ', @args), qr/ifname=tap100i83,/, "$chip unique TAP");
@@ -125,4 +130,31 @@ my $secure = { wlan0 => config({ %$ap, security => 'wpa2', password => 'rtw-test
 my @private = PVE::QemuServer::Wireless::devices(666, $secure, 1);
 ok(!grep(/rtw-test-password/, @private), 'no custom password in command arguments');
 ok(decode_json($private[-1])->{'air-file'}, 'private file for custom password');
+my $radio = { wlan0 => "${base}8822ce,wake-rx=1,interference=20,rx-loss=100,coex-rate=15" };
+my @boot = PVE::QemuServer::Wireless::devices(100, $radio, 1);
+ok(decode_json($boot[-1])->{'wake-rx'}, 'explicit WoWLAN receive');
+my $profile = decode_json(decode_json($boot[-1])->{'radio-profile'});
+is_deeply($profile, { interference => 20, 'rx-loss' => 100, 'tx-loss' => 0, 'coex-rate' => 15 },
+    'boot preset with zero defaults');
+my $value;
+my $monitor = sub {
+    my ($op, %args) = @_;
+    is($args{path}, '/machine/peripheral/wlan0', 'target only selected adapter');
+    is($args{property}, 'radio-profile', 'radio QOM property');
+    return $value = $args{value} if $op eq 'qom-set';
+    return $value;
+};
+my $call = sub { PVE::QemuServer::Wireless::radio($radio, { adapter => 'wlan0', %{$_[0]} }, $monitor, $_[1]) };
+$call->($profile, 1);
+is_deeply($call->({}, 0), $profile, 'runtime profile round trip');
+$call->({ restore => 1 }, 1);
+is($value, 'restore', 'restore startup values');
+for my $bad ({}, { 'rx-loss' => 20 }, { %$profile, restore => 1 }, { adapter => 'wlan1', restore => 1 }) {
+    ok(!eval { $call->($bad, 1); 1 }, 'reject incomplete or conflicting updates');
+}
+my @wake;
+PVE::QemuServer::Wireless::radio($radio, { adapter => 'wlan0', event => 'magic' },
+    sub { @wake = @_ }, 1);
+is_deeply(\@wake, ['qom-set', path => '/machine/peripheral/wlan0', property => 'wake-event',
+    value => 'magic'], 'wake targets only the requested device');
 done_testing();

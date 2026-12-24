@@ -6419,6 +6419,9 @@ for my $route (
     ['set_thunderbolt_fault', 'PUT', 'thunderbolt/fault', 'Trigger a temporary controller fault.'],
     ['bluetooth', 'GET', 'bluetooth', 'Read Bluetooth sensors and advertising history.'],
     ['sensor', 'PUT', 'bluetooth', 'Change the virtual Bluetooth sensor.'],
+    ['wireless_wake', 'POST', 'radio/wake', 'Simulate a guest-enabled WoWLAN event.'],
+    ['radio', 'GET', 'radio', 'Read wireless impairments and counters.'],
+    ['set_radio', 'PUT', 'radio', 'Set temporary per-adapter wireless impairments.'],
     ['wireless', 'GET', 'wireless', 'Read the current virtual wireless environment.'],
     ['signal', 'PUT', 'wireless', 'Update temporary hotspots or restore the adapter.'],
     ['index', 'GET', '', 'Read running state and available simulated components.'],
@@ -6455,6 +6458,18 @@ for my $route (
         $properties->{port} = { type => 'integer', minimum => 1, maximum => 2, description => 'Port number.' };
         $properties->{mode} = { type => 'string', enum => [qw(up down restore gen3x2 gen2x2 gen3x1 gen2x1)],
             description => 'Link override or recovery action.' };
+    } elsif ($suffix eq 'radio' || $op eq 'wireless_wake') {
+        $properties->{adapter} = { type => 'string', enum => [qw(wlan0 wlan1 wlan2 wlan3)],
+            description => 'Wireless adapter.' };
+        if ($op eq 'wireless_wake') {
+            $priv = 'VM.PowerMgmt';
+            $properties->{event} = { type => 'string', description => 'Wake trigger.',
+                enum => [qw(magic disconnect rekey-failure pattern network)] };
+        } elsif ($write) {
+            $priv = 'VM.Config.Network';
+            $properties = { %$properties, %{PVE::QemuServer::Wireless::profile_schema()},
+                restore => { type => 'boolean', optional => 1, description => 'Restore startup settings.' } };
+        }
     } elsif ($op eq 'bluetooth' || $op eq 'thunderbolt') {
         $properties->{after} = { type => 'integer', minimum => 0, optional => 1, description => 'Per-adapter sequence cursor.' };
         $properties->{limit} = { type => 'integer', minimum => 1, maximum => 64, optional => 1, description => 'Page size per adapter.' };
@@ -6520,6 +6535,8 @@ for my $route (
                     if $suffix eq 'thunderbolt/fault';
                 return PVE::QemuServer::Thunderbolt::runtime($conf, $param, $qmp, $write)
                     if $suffix eq 'thunderbolt';
+                return PVE::QemuServer::Wireless::radio($conf, $param, $qmp, $write)
+                    if $suffix eq 'radio' || $op eq 'wireless_wake';
                 return PVE::QemuServer::Wireless::bluetooth($conf, $param, $qmp)
                     if $op eq 'bluetooth' || $op eq 'sensor';
                 if ($op eq 'wireless' || $op eq 'signal') {
