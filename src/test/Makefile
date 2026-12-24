@@ -5,7 +5,11 @@ test: test_thunderbolt
 test: test_disk_disconnect
 test: test_battery
 test: test_ups
-test: test_disk_layout test_disk_health
+test: test_disk_layout test_disk_health test_wireless
+
+.PHONY: test_wireless
+test_wireless:
+	perl -I../ ./run_wireless_tests.pl
 
 .PHONY: test_disk_health
 test_disk_health:

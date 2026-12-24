@@ -38,6 +38,7 @@ SOURCES=Agent.pm	\
 	SDCard.pm	\
 	RunState.pm	\
 	StateFile.pm	\
+	Wireless.pm	\
 	Thunderbolt.pm	\
 	UPS.pm		\
 	USB.pm		\
