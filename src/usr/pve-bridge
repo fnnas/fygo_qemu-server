@@ -10,6 +10,7 @@ use PVE::Firewall;
 
 use PVE::QemuServer::Network;
 use PVE::QemuServer::Thunderbolt;
+use PVE::QemuServer::Wireless;
 
 my $iface = shift;
 
@@ -26,7 +27,7 @@ die "got strange interface name '$iface'\n"
 
 my $vmid = $1;
 my $index = $2;
-my $netid = $index =~ /^9([0-3])$/ ? "tbpeer$1" : "net$index";
+my $netid = $index =~ /^8([0-3])$/ ? "wlan$1" : $index =~ /^9([0-3])$/ ? "tbpeer$1" : "net$index";
 
 my $migratedfrom = $hotplug ? undef : $ENV{PVE_MIGRATED_FROM};
 
@@ -47,7 +48,9 @@ if ($netid =~ /^tbpeer/) {
     exit 0;
 }
 
-my $net = PVE::QemuServer::Network::parse_net($netconf);
+my $net = $netid =~ /^wlan/
+    ? PVE::QemuServer::Wireless::parse($netconf)
+    : PVE::QemuServer::Network::parse_net($netconf);
 die "unable to parse network config '$netid'\n" if !$net;
 
 PVE::Network::SDN::Vnets::add_dhcp_mapping($net->{bridge}, $net->{macaddr}, $vmid, $conf->{name});

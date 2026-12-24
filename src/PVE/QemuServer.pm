@@ -101,6 +101,7 @@ use PVE::QemuServer::RNG qw(parse_rng print_rng_device_commandline print_rng_obj
 use PVE::QemuServer::RunState;
 use PVE::QemuServer::StateFile;
 use PVE::QemuServer::Thunderbolt;
+use PVE::QemuServer::Wireless;
 use PVE::QemuServer::UPS;
 use PVE::QemuServer::USB;
 use PVE::QemuServer::Virtiofs qw(max_virtiofs start_all_virtiofsd);
@@ -1070,6 +1071,7 @@ for my $key (keys %{$PVE::QemuServer::Drive::drivedesc_hash}) {
     $confdesc->{$key} = $PVE::QemuServer::Drive::drivedesc_hash->{$key};
 }
 
+$confdesc->{"wlan$_"} = PVE::QemuServer::Wireless::description() for 0 .. 3;
 my %thunderbolt_options = PVE::QemuServer::Thunderbolt::config_descriptions();
 $confdesc->{$_} = $thunderbolt_options{$_} for keys %thunderbolt_options;
 $confdesc->{battery0} = PVE::QemuServer::Battery::config_description();
@@ -2171,6 +2173,10 @@ sub destroy_vm {
         PVE::QemuConfig->write_config($vmid, $replacement_conf);
     } else {
         PVE::QemuConfig->destroy_config($vmid);
+    }
+    for my $i (0 .. 3) {
+        my $file = "/var/lib/qemu-server/rtw88/$vmid-wlan$i";
+        warn "could not delete $file: $!\n" if -e $file && !unlink($file);
     }
 }
 
@@ -4121,6 +4127,8 @@ sub config_to_command {
         push @$devices, PVE::QemuServer::Thunderbolt::peer_devices($vmid, $conf, $tb_peers);
     }
 
+    push @$devices, PVE::QemuServer::Wireless::devices($vmid, $conf, $dry_run);
+
     my $nets_host_mtu =
         { map { split('=', $_) } PVE::Tools::split_list($options->{'nets-host-mtu'}) };
     for (my $i = 0; $i < $MAX_NETS; $i++) {
@@ -5643,6 +5651,20 @@ sub vmconfig_hotplug_pending {
                 );
             } elsif ($opt eq 'superio') {
                 PVE::QemuServer::Board::live_sensors($conf, $value, sub { mon_cmd($vmid, @_) });
+            } elsif ($opt =~ /^wlan([0-3])$/) {
+                my $iface = "tap" . $vmid . "i8$1";
+                die "skip\n" if !$conf->{$opt};
+                my $old = PVE::QemuServer::Wireless::parse($conf->{$opt});
+                my $new = PVE::QemuServer::Wireless::parse($value);
+                for my $k (qw(family chip bridge macaddr tag bluetooth group)) {
+                    die "skip\n" if ($old->{$k} // '') ne ($new->{$k} // '');
+                }
+                if (($old->{air} // '') ne ($new->{air} // '')) {
+                    mon_cmd($vmid, 'qom-set', path => "/machine/peripheral/$opt",
+                        property => 'air', value => Encode::decode_utf8(encode_json(PVE::QemuServer::Wireless::air($new))));
+                }
+                PVE::Network::tap_rate_limit($iface, $new->{rate})
+                    if ($old->{rate} // 0) != ($new->{rate} // 0);
             } elsif ($opt eq 'battery0' || $opt eq 'ups0') {
                 my $update = $opt eq 'battery0'
                     ? \&PVE::QemuServer::Battery::live_state_update
@@ -7368,7 +7390,7 @@ sub vm_stop_cleanup {
             PVE::Storage::deactivate_volumes($storecfg, $vollist);
         }
 
-        foreach my $ext (qw(mon qmp pid vnc qga fnoscheck.img)) {
+        foreach my $ext (qw(mon qmp pid vnc qga fnoscheck.img), map { "wlan$_.json" } 0 .. 3) {
             unlink "/var/run/qemu-server/${vmid}.$ext";
         }
 
@@ -7574,6 +7596,11 @@ sub check_bridge_access {
     return 1 if $authuser eq 'root@pam';
 
     for my $opt (sort keys $conf->%*) {
+        if ($opt =~ /^wlan[0-3]$/) {
+            my $net = PVE::QemuServer::Wireless::parse($conf->{$opt});
+            PVE::GuestHelpers::check_vnet_access($rpcenv, $authuser, $net->{bridge}, $net->{tag}, undef);
+            next;
+        }
         if ($opt =~ /^tbpeer[0-3]$/) {
             my $peer = PVE::QemuServer::Thunderbolt::parse_peer($conf->{$opt});
             PVE::GuestHelpers::check_vnet_access($rpcenv, $authuser, $peer->{bridge}, undef, undef)

@@ -1115,7 +1115,7 @@ my $check_vm_modify_config_perm = sub {
             $rpcenv->check_vm_perm($authuser, $vmid, $pool, ['VM.PowerMgmt']);
         } elsif ($diskoptions->{$opt}) {
             $rpcenv->check_vm_perm($authuser, $vmid, $pool, ['VM.Config.Disk']);
-        } elsif ($opt =~ m/^net\d+$/ || $opt eq 'running-nets-host-mtu') {
+        } elsif ($opt =~ m/^(?:net\d+|wlan[0-3])$/ || $opt eq 'running-nets-host-mtu') {
             $rpcenv->check_vm_perm($authuser, $vmid, $pool, ['VM.Config.Network']);
         } elsif ($cloudinitoptions->{$opt} || $opt =~ m/^ipconfig\d+$/) {
             # Storage-related privs for cicustom volumes are checked in check_storage_access()
@@ -1448,6 +1448,7 @@ __PACKAGE__->register_method({
             &$resolve_cdrom_alias($param);
 
             PVE::QemuServer::Battery::validate_config($param);
+            PVE::QemuServer::Wireless::prepare($param);
             check_thunderbolt_peers($rpcenv, $authuser, $vmid, $param);
             PVE::QemuServer::UPS::parse($param->{ups0});
             PVE::QemuServer::NVMe::topology($param);
@@ -2393,6 +2394,7 @@ my $update_vm_api = sub {
             $conf, $param, \@check_delete,
         );
         PVE::QemuServer::Battery::validate_update($conf, $param, \@check_delete);
+        PVE::QemuServer::Wireless::prepare($param);
         check_thunderbolt_peers($rpcenv, $authuser, $vmid, $param);
         PVE::QemuServer::UPS::parse($param->{ups0});
         PVE::QemuServer::NVMe::validate_update(
@@ -2630,7 +2632,7 @@ my $update_vm_api = sub {
                 assert_tag_permissions($vmid, $val, '', $rpcenv, $authuser);
                 delete $conf->{$opt};
                 PVE::QemuConfig->write_config($vmid, $conf);
-            } elsif ($opt =~ m/^net\d+$/) {
+            } elsif ($opt =~ m/^(?:net\d+|wlan[0-3])$/) {
                 if ($conf->{$opt}) {
                     PVE::QemuServer::check_bridge_access(
                         $rpcenv,
@@ -2769,7 +2771,7 @@ my $update_vm_api = sub {
                 );
                 $conf->{pending}->{$opt} =
                     PVE::GuestHelpers::get_unique_tags($param->{$opt});
-            } elsif ($opt =~ m/^net\d+$/) {
+            } elsif ($opt =~ m/^(?:net\d+|wlan[0-3])$/) {
                 if ($conf->{$opt}) {
                     PVE::QemuServer::check_bridge_access(
                         $rpcenv,
@@ -4805,6 +4807,10 @@ __PACKAGE__->register_method({
                     my $dc = PVE::Cluster::cfs_read_file('datacenter.cfg');
                     $net->{macaddr} = PVE::Tools::random_ether_addr($dc->{mac_prefix});
                     $newconf->{$opt} = PVE::QemuServer::Network::print_net($net);
+                } elsif ($opt =~ /^wlan[0-3]$/) {
+                    my $copy = { $opt => $value };
+                    PVE::QemuServer::Wireless::prepare($copy, 1);
+                    $newconf->{$opt} = $copy->{$opt};
                 } elsif (PVE::QemuServer::is_valid_drivename($opt)) {
                     my $drive = PVE::QemuServer::parse_drive($opt, $value);
                     die "unable to parse drive options for '$opt'\n" if !$drive;
@@ -6411,6 +6417,10 @@ for my $route (
     ['set_thunderbolt', 'PUT', 'thunderbolt', 'Change a temporary Thunderbolt link setting.'],
     ['thunderbolt_fault', 'GET', 'thunderbolt/fault', 'Read controller fault rules and counters.'],
     ['set_thunderbolt_fault', 'PUT', 'thunderbolt/fault', 'Trigger a temporary controller fault.'],
+    ['bluetooth', 'GET', 'bluetooth', 'Read Bluetooth sensors and advertising history.'],
+    ['sensor', 'PUT', 'bluetooth', 'Change the virtual Bluetooth sensor.'],
+    ['wireless', 'GET', 'wireless', 'Read the current virtual wireless environment.'],
+    ['signal', 'PUT', 'wireless', 'Set a temporary hotspot signal or restore the adapter.'],
     ['index', 'GET', '', 'Read running state and available simulated components.'],
     ['capabilities', 'GET', 'capabilities', 'List simulated hardware controls.'],
     ['status', 'GET', 'status', 'Read simulated hardware state.'],
@@ -6445,9 +6455,25 @@ for my $route (
         $properties->{port} = { type => 'integer', minimum => 1, maximum => 2, description => 'Port number.' };
         $properties->{mode} = { type => 'string', enum => [qw(up down restore gen3x2 gen2x2 gen3x1 gen2x1)],
             description => 'Link override or recovery action.' };
-    } elsif ($op eq 'thunderbolt') {
+    } elsif ($op eq 'bluetooth' || $op eq 'thunderbolt') {
         $properties->{after} = { type => 'integer', minimum => 0, optional => 1, description => 'Per-adapter sequence cursor.' };
         $properties->{limit} = { type => 'integer', minimum => 1, maximum => 64, optional => 1, description => 'Page size per adapter.' };
+    } elsif ($op eq 'sensor') {
+        $properties->{action} = {
+            type => 'string', optional => 1, description => 'Bluetooth peripheral action.',
+            enum => [qw(keyboard mouse forget-2 forget-3 forget-4 forget-5)],
+        };
+        $priv = 'VM.Config.Network';
+        $properties->{adapter} = { type => 'string', enum => [qw(wlan0 wlan1 wlan2 wlan3)], description => 'Wireless adapter.' };
+        $properties->{battery} = { type => 'integer', minimum => 0, maximum => 100, optional => 1, description => 'Battery percentage.' };
+        $properties->{temperature} = { type => 'integer', minimum => -4000, maximum => 12500, optional => 1, description => 'Hundredths of a degree Celsius.' };
+        $properties->{restore} = { type => 'boolean', optional => 1, description => 'Restore default sensor values.' };
+    } elsif ($op eq 'signal') {
+        $priv = 'VM.Config.Network';
+        $properties->{adapter} = { type => 'string', enum => [qw(wlan0 wlan1 wlan2 wlan3)], description => 'Wireless adapter.' };
+        $properties->{bssid} = get_standard_option('mac-addr', { optional => 1 });
+        $properties->{rssi} = { type => 'integer', minimum => -100, maximum => -1, optional => 1, description => 'Signal strength in dBm.' };
+        $properties->{restore} = { type => 'boolean', optional => 1, description => 'Restore the persisted hotspot configuration.' };
     } elsif ($op eq 'events') {
         $properties->{after} = { type => 'integer', minimum => 0, optional => 1, description => 'Sequence cursor.' };
         $properties->{limit} = { type => 'integer', minimum => 1, maximum => 500, optional => 1, description => 'Page size.' };
@@ -6486,6 +6512,10 @@ for my $route (
                     if $suffix eq 'thunderbolt/fault';
                 return PVE::QemuServer::Thunderbolt::runtime($conf, $param, $qmp, $write)
                     if $suffix eq 'thunderbolt';
+                return PVE::QemuServer::Wireless::bluetooth($conf, $param, $qmp)
+                    if $op eq 'bluetooth' || $op eq 'sensor';
+                return PVE::QemuServer::Wireless::runtime($conf, $param, $qmp)
+                    if $op eq 'wireless' || $op eq 'signal';
                 return PVE::QemuServer::Hardware::request($conf, $op, $param, $qmp);
             };
             return $write ? PVE::QemuConfig->lock_config($vmid, $run) : $run->();
