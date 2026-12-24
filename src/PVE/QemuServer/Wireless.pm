@@ -4,7 +4,7 @@ use strict;
 use warnings;
 use File::Path qw(make_path);
 use JSON qw(encode_json decode_json);
-use MIME::Base64 qw(decode_base64);
+use MIME::Base64 qw(decode_base64 encode_base64);
 use Encode qw(encode_utf8);
 
 use PVE::JSONSchema qw(get_standard_option parse_property_string print_property_string);
@@ -221,35 +221,56 @@ sub bluetooth {
 }
 
 sub runtime {
-    my ($conf, $param, $qmp) = @_;
+    my ($conf, $param, $qmp, $reveal) = @_;
     my $id = $param->{adapter};
     my $read = sub {
         my ($key) = @_;
-        my $json = $qmp->('qom-get', path => "/machine/peripheral/$key", property => 'air');
+        my $json = $qmp->('qom-get', path => "/machine/peripheral/$key", property => 'air-status');
         return decode_json(encode_utf8($json));
     };
     if (!$id) {
         my $result = {};
         for my $key (grep { /^wlan[0-3]$/ } keys %$conf) {
-            $result->{$key} = $read->($key);
+            my $aps = $read->($key);
+            if (!$reveal) {
+                delete $_->{password} for @$aps;
+            }
+            $result->{$key} = $aps;
         }
         return $result;
     }
-    die "wireless adapter not configured\n" if !$conf->{$id};
+    raise_param_exc({ adapter => 'wireless adapter not configured' }) if !$conf->{$id};
+    my $net = parse($conf->{$id});
     my $aps;
     if ($param->{restore}) {
-        $aps = air(parse($conf->{$id}));
+        raise_param_exc({ restore => 'restore cannot be combined with hotspot edits' })
+            if grep { defined($param->{$_}) } qw(action hotspot bssid rssi);
+        $aps = air($net);
     } else {
-        die "BSSID and RSSI are required\n" if !$param->{bssid} || !defined($param->{rssi});
+        my $action = $param->{action} // 'signal';
+        raise_param_exc({ action => 'invalid hotspot parameters' })
+            if ($action eq 'signal') != defined($param->{rssi})
+            || ($action ne 'add') != defined($param->{bssid})
+            || ($action eq 'add' || $action eq 'edit') != defined($param->{hotspot});
         $aps = $read->($id);
-        my %saved = map { lc($_->{bssid}) => $_ } @{air(parse($conf->{$id}))};
-        for my $entry (@$aps) {
-            my $pw = $saved{lc($entry->{bssid})}->{password};
-            $entry->{password} = $pw if defined($pw);
+        delete $_->{connected} for @$aps;
+        my $index;
+        if ($action ne 'add') {
+            ($index) = grep { lc($aps->[$_]->{bssid}) eq lc($param->{bssid}) } 0 .. $#$aps;
+            raise_param_exc({ bssid => 'hotspot no longer exists' }) if !defined($index);
         }
-        my ($ap) = grep { lc($_->{bssid}) eq lc($param->{bssid}) } @$aps;
-        die "hotspot no longer exists\n" if !$ap;
-        $ap->{rssi} = int($param->{rssi});
+        if ($action eq 'signal') {
+            $aps->[$index]->{rssi} = int($param->{rssi});
+        } elsif ($action eq 'remove') {
+            splice(@$aps, $index, 1);
+        } else {
+            my $ap = eval { decode_json(decode_base64($param->{hotspot})) };
+            raise_param_exc({ hotspot => 'invalid hotspot' })
+                if ref($ap) ne 'HASH' || exists($ap->{enabled});
+            $aps->[$index // scalar(@$aps)] = $ap;
+        }
+        $aps = eval { air({ %$net, air => encode_base64(encode_json($aps), '') }) };
+        raise_param_exc({ hotspot => $@ }) if $@;
     }
     $qmp->('qom-set', path => "/machine/peripheral/$id", property => 'air',
         value => Encode::decode_utf8(encode_json($aps)));

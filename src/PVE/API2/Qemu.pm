@@ -6420,7 +6420,7 @@ for my $route (
     ['bluetooth', 'GET', 'bluetooth', 'Read Bluetooth sensors and advertising history.'],
     ['sensor', 'PUT', 'bluetooth', 'Change the virtual Bluetooth sensor.'],
     ['wireless', 'GET', 'wireless', 'Read the current virtual wireless environment.'],
-    ['signal', 'PUT', 'wireless', 'Set a temporary hotspot signal or restore the adapter.'],
+    ['signal', 'PUT', 'wireless', 'Update temporary hotspots or restore the adapter.'],
     ['index', 'GET', '', 'Read running state and available simulated components.'],
     ['capabilities', 'GET', 'capabilities', 'List simulated hardware controls.'],
     ['status', 'GET', 'status', 'Read simulated hardware state.'],
@@ -6471,6 +6471,14 @@ for my $route (
     } elsif ($op eq 'signal') {
         $priv = 'VM.Config.Network';
         $properties->{adapter} = { type => 'string', enum => [qw(wlan0 wlan1 wlan2 wlan3)], description => 'Wireless adapter.' };
+        $properties->{action} = {
+            type => 'string', optional => 1, enum => [qw(add edit remove)],
+            description => 'Hotspot operation. Omit to change signal strength or restore defaults.',
+        };
+        $properties->{hotspot} = {
+            type => 'string', optional => 1, maxLength => 2048,
+            description => 'Base64 encoded JSON hotspot for add or edit.',
+        };
         $properties->{bssid} = get_standard_option('mac-addr', { optional => 1 });
         $properties->{rssi} = { type => 'integer', minimum => -100, maximum => -1, optional => 1, description => 'Signal strength in dBm.' };
         $properties->{restore} = { type => 'boolean', optional => 1, description => 'Restore the persisted hotspot configuration.' };
@@ -6514,8 +6522,12 @@ for my $route (
                     if $suffix eq 'thunderbolt';
                 return PVE::QemuServer::Wireless::bluetooth($conf, $param, $qmp)
                     if $op eq 'bluetooth' || $op eq 'sensor';
-                return PVE::QemuServer::Wireless::runtime($conf, $param, $qmp)
-                    if $op eq 'wireless' || $op eq 'signal';
+                if ($op eq 'wireless' || $op eq 'signal') {
+                    my $rpcenv = PVE::RPCEnvironment::get();
+                    my $reveal = $write || $rpcenv->check(
+                        $rpcenv->get_user(), "/vms/$vmid", ['VM.Config.Network'], 1);
+                    return PVE::QemuServer::Wireless::runtime($conf, $param, $qmp, $reveal);
+                }
                 return PVE::QemuServer::Hardware::request($conf, $op, $param, $qmp);
             };
             return $write ? PVE::QemuConfig->lock_config($vmid, $run) : $run->();
