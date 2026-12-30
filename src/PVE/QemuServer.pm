@@ -72,6 +72,7 @@ use PVE::QemuServer::CPUConfig qw(
     get_cvm_type
 );
 use PVE::QemuServer::CPUFlags;
+use PVE::QemuServer::GroupPolicy;
 use PVE::QemuServer::Drive qw(
     is_valid_drivename
     checked_volume_format
@@ -6670,6 +6671,7 @@ sub vm_start {
         sub {
             my $conf = PVE::QemuConfig->load_config($vmid, $migrate_opts->{migratedfrom});
 
+            PVE::QemuServer::GroupPolicy::start($vmid, $conf);
             die "you can't start a vm if it's a template\n"
                 if !$params->{skiptemplate} && PVE::QemuConfig->is_template($conf);
 
@@ -7281,6 +7283,7 @@ sub vm_reset {
 
             PVE::QemuConfig->check_lock($conf) if !$skiplock;
 
+            PVE::QemuServer::GroupPolicy::start($vmid, $conf);
             mon_cmd($vmid, "system_reset");
         },
     );
@@ -7575,6 +7578,7 @@ sub vm_reboot {
                 # only reboot if running, as qmeventd starts it again on a stop event
                 return if !check_running($vmid);
 
+                PVE::QemuServer::GroupPolicy::start($vmid);
                 create_reboot_request($vmid);
 
                 my $storecfg = PVE::Storage::config();
@@ -8269,6 +8273,16 @@ sub restore_proxmox_backup_archive {
         $param = [$pbs_backup_name, "qemu-server.conf", $cfgfn];
         PVE::Storage::PBSPlugin::run_raw_client_cmd($scfg, $storeid, $cmd, $param);
 
+        my $fh = IO::File->new($cfgfn, "r")
+            || die "unable to read qemu-server.conf - $!\n";
+
+        $virtdev_hash =
+            $parse_backup_hints->($rpcenv, $user, $storecfg, $fh, $devinfo, $options);
+        PVE::QemuServer::GroupPolicy::restore(
+            $rpcenv, $user, $vmid, $storecfg, $conffile, $cfgfn, $options, $virtdev_hash, $oldconf,
+        );
+        $options->{before_write}->() if $options->{before_write};
+
         if ($has_firewall_config) {
             $param = [$pbs_backup_name, "fw.conf", $firewall_config_fn];
             PVE::Storage::PBSPlugin::run_raw_client_cmd($scfg, $storeid, $cmd, $param);
@@ -8277,12 +8291,6 @@ sub restore_proxmox_backup_archive {
             mkdir $pve_firewall_dir; # make sure the dir exists
             PVE::Tools::file_copy($firewall_config_fn, "${pve_firewall_dir}/$vmid.fw");
         }
-
-        my $fh = IO::File->new($cfgfn, "r")
-            || die "unable to read qemu-server.conf - $!\n";
-
-        $virtdev_hash =
-            $parse_backup_hints->($rpcenv, $user, $storecfg, $fh, $devinfo, $options);
 
         # fixme: rate limit?
 
@@ -8449,17 +8457,21 @@ sub restore_external_archive {
             or die "backup provider failed to extract guest configuration\n";
         PVE::Tools::file_set_contents($cfgfn, $data);
 
+        my $fh = IO::File->new($cfgfn, "r") or die "unable to read qemu-server.conf - $!\n";
+
+        $virtdev_hash =
+            $parse_backup_hints->($rpcenv, $user, $storecfg, $fh, $devinfo, $options);
+        PVE::QemuServer::GroupPolicy::restore(
+            $rpcenv, $user, $vmid, $storecfg, $conffile, $cfgfn, $options, $virtdev_hash, $oldconf,
+        );
+        $options->{before_write}->() if $options->{before_write};
+
         if ($data = $backup_provider->archive_get_firewall_config($volname)) {
             PVE::Tools::file_set_contents($firewall_config_fn, $data);
             my $pve_firewall_dir = '/etc/pve/firewall';
             mkdir $pve_firewall_dir; # make sure the dir exists
             PVE::Tools::file_copy($firewall_config_fn, "${pve_firewall_dir}/$vmid.fw");
         }
-
-        my $fh = IO::File->new($cfgfn, "r") or die "unable to read qemu-server.conf - $!\n";
-
-        $virtdev_hash =
-            $parse_backup_hints->($rpcenv, $user, $storecfg, $fh, $devinfo, $options);
 
         # create empty/temp config
         PVE::Tools::file_set_contents($conffile, "memory: 128\nlock: create");
@@ -8863,14 +8875,18 @@ sub restore_vma_archive {
         my $fh = IO::File->new($cfgfn, "r")
             || die "unable to read qemu-server.conf - $!\n";
 
+        $virtdev_hash = $parse_backup_hints->($rpcenv, $user, $cfg, $fh, $devinfo, $opts);
+        PVE::QemuServer::GroupPolicy::restore(
+            $rpcenv, $user, $vmid, $cfg, $conffile, $cfgfn, $opts, $virtdev_hash, $oldconf,
+        );
+        $opts->{before_write}->() if $opts->{before_write};
+
         my $fwcfgfn = "$tmpdir/qemu-server.fw";
         if (-f $fwcfgfn) {
             my $pve_firewall_dir = '/etc/pve/firewall';
             mkdir $pve_firewall_dir; # make sure the dir exists
             PVE::Tools::file_copy($fwcfgfn, "${pve_firewall_dir}/$vmid.fw");
         }
-
-        $virtdev_hash = $parse_backup_hints->($rpcenv, $user, $cfg, $fh, $devinfo, $opts);
 
         foreach my $info (values %{$virtdev_hash}) {
             my $storeid = $info->{storeid};
@@ -9003,6 +9019,12 @@ sub restore_vma_archive {
 
 sub restore_tar_archive {
     my ($archive, $vmid, $user, $opts) = @_;
+
+    # Legacy sequential extraction cannot preflight volume sizes before teardown.
+    die "Use a VMA or PBS backup to restore a VM subject to custom limits.\n"
+        if PVE::QemuServer::GroupPolicy::limits(PVE::RPCEnvironment::get(), $user, $vmid);
+
+    $opts->{before_write}->() if $opts->{before_write};
 
     if (scalar(keys $opts->{override_conf}->%*) > 0) {
         my $keystring = join(' ', keys $opts->{override_conf}->%*);

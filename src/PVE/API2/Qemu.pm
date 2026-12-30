@@ -42,6 +42,7 @@ use PVE::QemuServer::NVMe;
 use PVE::QemuServer::Helpers;
 use PVE::QemuServer::ImportDisk;
 use PVE::QemuServer::Hardware;
+use PVE::QemuServer::GroupPolicy;
 use PVE::QemuServer::Monitor qw(mon_cmd vm_qmp_peer);
 use PVE::QemuServer::Machine;
 use PVE::QemuServer::Memory qw(get_current_memory);
@@ -1169,6 +1170,8 @@ sub assert_scsi_feature_compatibility {
     }
 }
 
+__PACKAGE__->register_method(PVE::QemuServer::GroupPolicy::report_method());
+
 __PACKAGE__->register_method({
     name => 'vmlist',
     path => '',
@@ -1365,6 +1368,7 @@ __PACKAGE__->register_method({
         my $vmid = extract_param($param, 'vmid');
 
         my $archive = extract_param($param, 'archive');
+        my $limits = PVE::QemuServer::GroupPolicy::limits($rpcenv, $authuser, $vmid);
         my $is_restore = !!$archive;
 
         my $bwlimit = extract_param($param, 'bwlimit');
@@ -1477,6 +1481,10 @@ __PACKAGE__->register_method({
 
         my $emsg = $is_restore ? "unable to restore VM $vmid -" : "unable to create VM $vmid -";
 
+        # A forced restore to a free ID still creates a new reservation. Do not allow
+        # an intervening create to turn that into an overwrite.
+        my $preflight = $is_restore && $limits;
+        $force = 0 if $preflight && !-e $filename;
         eval { PVE::QemuConfig->create_and_lock_config($vmid, $force) };
         die "$emsg $@" if $@;
 
@@ -1497,6 +1505,12 @@ __PACKAGE__->register_method({
                     live => $live_restore,
                     override_conf => $param,
                 };
+                if ($preflight) {
+                    $restore_options->{before_write} = sub {
+                        $preflight = 0;
+                        PVE::ReplicationState::delete_guest_states($vmid);
+                    };
+                }
                 if (my $volid = $archive->{volid}) {
                     # best effort, real check is after restoring!
                     my $merged = eval {
@@ -1553,8 +1567,8 @@ __PACKAGE__->register_method({
                     if $unique;
             };
 
-            # ensure no old replication state are exists
-            PVE::ReplicationState::delete_guest_states($vmid);
+            # For restricted restores, defer this until all limits have been checked.
+            PVE::ReplicationState::delete_guest_states($vmid) if !$preflight;
 
             PVE::QemuConfig->lock_config_full($vmid, 1, $realcmd);
 
@@ -1583,6 +1597,7 @@ __PACKAGE__->register_method({
 
             my $realcmd = sub {
                 my $conf = $param;
+                PVE::QemuServer::GroupPolicy::check($rpcenv, $authuser, $vmid, $conf, $storecfg);
                 my $arch = PVE::QemuServer::Helpers::get_vm_arch($conf);
 
                 for my $opt (sort keys $param->%*) {
@@ -1699,6 +1714,13 @@ __PACKAGE__->register_method({
             $code = sub {
                 eval { $restorefn->() };
                 if (my $err = $@) {
+                    if ($preflight && !$force) {
+                        my $removed = eval {
+                            PVE::QemuServer::GroupPolicy::discard_restore_reservation($vmid);
+                        };
+                        warn $@ if $@;
+                        die $err if $removed;
+                    }
                     eval { PVE::QemuConfig->remove_lock($vmid, 'create') };
                     warn $@ if $@;
                     if ($restored_data) {
@@ -1790,6 +1812,7 @@ __PACKAGE__->register_method({
             { subdir => 'monitor' },
             { subdir => 'gpio' },
             { subdir => 'hardware' },
+            { subdir => 'custom-limits' },
             { subdir => 'fnoscheck-default' },
             { subdir => 'agent' },
             { subdir => 'snapshot' },
@@ -2407,6 +2430,9 @@ my $update_vm_api = sub {
 
     my $updatefn = sub {
         my ($conf, $unbound_docks) = $load_and_check_config->(1);
+        PVE::QemuServer::GroupPolicy::update(
+            $rpcenv, $authuser, $vmid, $conf, $storecfg, $param, \@delete, $force,
+        );
 
         PVE::Cluster::log_msg('info', $authuser, "update VM $vmid: " . join(' ', @paramarr));
 
@@ -3901,6 +3927,7 @@ __PACKAGE__->register_method({
 
         my $storecfg = PVE::Storage::config();
 
+        PVE::QemuServer::GroupPolicy::start($vmid);
         if (PVE::HA::Config::vm_is_ha_managed($vmid) && !$stateuri && $rpcenv->{type} ne 'ha') {
             my $hacmd = sub {
                 my $upid = shift;
@@ -4451,6 +4478,7 @@ __PACKAGE__->register_method({
         raise_param_exc({ nocheck => "Only root may use this option." })
             if $nocheck && $authuser ne 'root@pam';
 
+        PVE::QemuServer::GroupPolicy::start($vmid);
         my $to_disk_suspended;
         eval {
             PVE::QemuConfig->lock_config(
@@ -4705,6 +4733,7 @@ __PACKAGE__->register_method({
         my $vmid = extract_param($param, 'vmid');
         my $newid = extract_param($param, 'newid');
         my $pool = extract_param($param, 'pool');
+        PVE::QemuServer::GroupPolicy::limits($rpcenv, $authuser, $newid);
 
         my $snapname = extract_param($param, 'snapname');
         my $storage = extract_param($param, 'storage');
@@ -4857,6 +4886,7 @@ __PACKAGE__->register_method({
                 }
             }
 
+            PVE::QemuServer::GroupPolicy::clone($rpcenv, $authuser, $newid, $oldconf, $storecfg);
             return ($conffile, $newconf, $oldconf, $vollist, $drives, $fullclone);
         };
 
@@ -5160,6 +5190,9 @@ __PACKAGE__->register_method({
             my ($oldstoreid, $oldvolname) = PVE::Storage::parse_volume_id($old_volid);
             my $oldfmt = (PVE::Storage::parse_volname($storecfg, $old_volid))[6];
 
+            PVE::QemuServer::GroupPolicy::move(
+                $rpcenv, $authuser, $vmid, $conf, $storecfg, $old_volid, !$param->{delete},
+            );
             if ($param->{delete}) {
                 my $owner = (PVE::Storage::parse_volname($storecfg, $old_volid))[2];
                 die "Volume '$old_volid' is not owned by VM '$vmid' - cannot delete source\n"
@@ -5386,6 +5419,10 @@ __PACKAGE__->register_method({
             PVE::QemuConfig->check_protection($source_conf, "can't remove drive '$disk'");
             my $target_conf = PVE::QemuConfig->load_config($target_vmid);
             PVE::QemuConfig->check_lock($target_conf);
+            PVE::QemuServer::GroupPolicy::update(
+                $rpcenv, $authuser, $target_vmid, $target_conf, $storecfg,
+                { $target_disk => $source_conf->{$disk} }, [], 0,
+            );
 
             die "Can't move disks from or to template VMs\n"
                 if ($source_conf->{template} || $target_conf->{template});
@@ -6777,6 +6814,9 @@ __PACKAGE__->register_method({
             }
             $newsize += $size if $ext;
             $newsize = int($newsize);
+            PVE::QemuServer::GroupPolicy::move(
+                $rpcenv, $authuser, $vmid, $conf, $storecfg, $volid, 0, $newsize,
+            );
 
             die "shrinking disks is not supported\n" if $newsize < $size;
 

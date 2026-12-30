@@ -14,6 +14,7 @@ use PVE::QemuServer::Blockdev;
 use PVE::QemuServer::CPUConfig;
 use PVE::QemuServer::Drive;
 use PVE::QemuServer::Helpers;
+use PVE::QemuServer::GroupPolicy;
 use PVE::QemuServer::Monitor qw(mon_cmd);
 use PVE::QemuServer;
 use PVE::QemuServer::Machine;
@@ -454,6 +455,7 @@ sub __snapshot_rollback_hook {
     my ($class, $vmid, $conf, $snap, $prepare, $data) = @_;
 
     if ($prepare) {
+        PVE::QemuServer::GroupPolicy::start($vmid, $snap);
         # we save the machine of the current config
         $data->{oldmachine} = $conf->{machine};
     } else {

@@ -1,7 +1,11 @@
 all: test
 
 test: test_qmp_client test_snapshot test_cfg_to_cmd test_cfg_to_cmd_aarch64 test_pci_addr_conflicts test_pci_reservation test_qemu_img_convert test_migration test_restore_config test_parse_config test_nvme test_usbdisk test_emmc test_sdcard test_custom_machine test_vfio_display test_display_types
-test: test_thunderbolt
+test: test_thunderbolt test_custom_limits
+
+.PHONY: test_custom_limits
+test_custom_limits:
+	perl -I../ ./run_custom_limits_tests.pl
 test: test_disk_disconnect
 test: test_battery
 test: test_ups
