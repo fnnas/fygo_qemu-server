@@ -28,6 +28,7 @@ die "got strange interface name '$iface'\n"
 my $vmid = $1;
 my $index = $2;
 my $netid = $index =~ /^8([0-3])$/ ? "wlan$1" : $index =~ /^9([0-3])$/ ? "tbpeer$1" : "net$index";
+$netid = "tbdock$1" if $index =~ /^7([0-3])$/;
 
 my $migratedfrom = $hotplug ? undef : $ENV{PVE_MIGRATED_FROM};
 
@@ -39,6 +40,14 @@ $netconf = $conf->{pending}->{$netid} if !$migratedfrom && defined($conf->{pendi
 
 die "unable to get network config '$netid'\n"
     if !defined($netconf);
+
+if ($netid =~ /^tbdock/) {
+    my $dock = PVE::QemuServer::Thunderbolt::parse_dock($netconf);
+    my $bridge = $dock->{'nic-bridge'} or die "missing dock network bridge\n";
+    PVE::Network::SDN::Zones::tap_create($iface, $bridge);
+    PVE::QemuServer::Network::tap_plug($iface, $bridge, $dock->{'nic-tag'}, 0, undef, $dock->{'nic-rate'});
+    exit 0;
+}
 
 if ($netid =~ /^tbpeer/) {
     my $peer = PVE::QemuServer::Thunderbolt::parse_peer($netconf);

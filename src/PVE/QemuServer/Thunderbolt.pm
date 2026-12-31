@@ -154,6 +154,14 @@ my $host_format = {
     },
 };
 my $dock_format = {
+    'nic-bridge' => PVE::JSONSchema::get_standard_option('pve-bridge-id', { optional => 1 }),
+    'nic-mac' => PVE::JSONSchema::get_standard_option('mac-addr', { optional => 1 }),
+    'nic-tag' => { type => 'integer', optional => 1, minimum => 1, maximum => 4094,
+        description => 'VLAN tag on the dock network interface.' },
+    'nic-rate' => { type => 'number', optional => 1, minimum => 0,
+        description => 'Dock network rate limit in MiB/s.' },
+    'nic-link-down' => { type => 'boolean', optional => 1, default => 0,
+        description => 'Disconnect only the built-in Ethernet cable.' },
     host => {
         type => 'string',
         pattern => '^thunderbolt[01]$',
@@ -204,6 +212,11 @@ my $peer_format = {
 
 our $UNBOUND_DOCK = 'disconnected=1';
 
+sub parse_dock {
+    my ($value) = @_;
+    return parse_property_string($dock_format, $value);
+}
+
 sub unbind_deleted_controllers {
     my ($conf, $changes, $deletions) = @_;
     my $pending = $conf->{pending} // {};
@@ -216,7 +229,9 @@ sub unbind_deleted_controllers {
         next if $deleted{$id} || $pending_delete->{$id} || exists($changes->{$id});
         my $value = $pending->{$id} // $conf->{$id} // next;
         my $dock = parse_property_string($dock_format, $value);
-        $unbound{$id} = $UNBOUND_DOCK if $dock->{host} && $deleted{ $dock->{host} };
+        if ($dock->{host} && $deleted{ $dock->{host} }) {
+            $unbound{$id} = join(',', $UNBOUND_DOCK, grep { /^nic-/ } split(/,/, $value));
+        }
     }
     return \%unbound;
 }
@@ -385,6 +400,8 @@ sub topology {
         my ($id) = @_;
         my $dock = $docks->{$id};
         return $dock->{root} if exists($dock->{root});
+        die "$id: dock Ethernet options require a bridge\n"
+            if !$dock->{'nic-bridge'} && ($dock->{'nic-tag'} || $dock->{'nic-rate'} || $dock->{'nic-link-down'});
         die "$id: Thunderbolt docks cannot form a cycle\n" if $visiting{$id};
         local $visiting{$id} = 1;
         my ($host, $parent, $port) = $dock->@{qw(host parent port)};
@@ -584,11 +601,20 @@ my sub print_nvme_properties {
 }
 
 sub dock_device {
-    my ($id, $dock, $nvme_hotplug, $pci_devices) = @_;
+    my ($id, $dock, $nvme_hotplug, $pci_devices, $vmid) = @_;
     my $spec = "usb4-device,id=$id,bus=$dock->{root}.0,port=$dock->{port},dock=on"
         . ",downstream-ports=$dock->{downstream_ports}";
     $spec .= ",parent=$dock->{parent}" if $dock->{parent};
     $spec .= ',x-cable=off' if $dock->{disconnected};
+    if ($dock->{'nic-bridge'}) {
+        $spec .= ",nic-netdev=net-$id";
+        $spec .= ',nic-link-down=on' if $dock->{'nic-link-down'};
+    }
+    my $mac = $dock->{'nic-mac'};
+    if (!$mac && $vmid && $dock->{'nic-bridge'} && $id =~ /^tbdock([0-3])$/) {
+        $mac = sprintf('02:%02X:%02X:%02X:%02X:%02X', $1, unpack('C4', pack('N', $vmid)));
+    }
+    $spec .= ",nic-mac=$mac" if $mac;
     my $serial = ($dock->{serial} // $id) =~ s/,/,,/gr;
     $spec .= ",serial=$serial";
     for my $slot (sort keys %{ $dock->{cards} // {} }) {
@@ -800,7 +826,13 @@ sub devices {
     for my $id (@$order) {
         my $dock = $docks->{$id};
         next if !$dock->{active};
-        push @devices, '-device', dock_device($id, $dock, $nvme_hotplug, $pci_devices);
+        if ($dock->{'nic-bridge'}) {
+            my ($index) = $id =~ /^tbdock([0-3])$/;
+            my $dir = '/usr/libexec/qemu-server';
+            push @devices, '-netdev', "type=tap,id=net-$id,ifname=tap${vmid}i7$index,"
+                . "script=$dir/pve-bridge,downscript=$dir/pve-bridgedown";
+        }
+        push @devices, '-device', dock_device($id, $dock, $nvme_hotplug, $pci_devices, $vmid);
         next if !$dock->{downstream_ports};
         for my $port (sort keys %{ $dock->{disks} // {} }) {
             my $disk = $dock->{disks}->{$port};

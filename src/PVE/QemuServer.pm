@@ -102,6 +102,7 @@ use PVE::QemuServer::RNG qw(parse_rng print_rng_device_commandline print_rng_obj
 use PVE::QemuServer::RunState;
 use PVE::QemuServer::StateFile;
 use PVE::QemuServer::Thunderbolt;
+use PVE::QemuServer::Thunderbolt::DockAccess;
 use PVE::QemuServer::Thunderbolt::Peer;
 use PVE::QemuServer::Wireless;
 use PVE::QemuServer::UPS;
@@ -4757,6 +4758,19 @@ my sub thunderbolt_update_dock_connection {
         die "skip\n" if ($old->{$key} // '') ne ($dock->{$key} // '');
     }
     return if !$dock->{active};
+    # Changing the tap backend or MAC needs a new NIC. Never tear down the
+    # whole dock (including live disks) just to replace its network backend.
+    for my $field (qw(nic-bridge nic-mac nic-tag nic-rate)) {
+        die "skip\n" if ($old->{$field} // '') ne ($dock->{$field} // '');
+    }
+    if (safe_boolean_ne($old->{'nic-link-down'}, $dock->{'nic-link-down'})) {
+        die "skip\n" if safe_boolean_ne($old->{disconnected}, $dock->{disconnected});
+        my $obj = "/machine/peripheral/$id";
+        my $link = eval { mon_cmd($vmid, 'qom-get', path => $obj, property => 'nic-link-down') };
+        die "skip\n" if !defined($link);
+        mon_cmd($vmid, 'qom-set', path => $obj, property => 'nic-link-down',
+            value => $dock->{'nic-link-down'} ? JSON::true : JSON::false);
+    }
     return if !safe_boolean_ne($old->{disconnected}, $dock->{disconnected});
 
     my $path = "/machine/peripheral/$id";
@@ -5552,6 +5566,7 @@ sub vmconfig_hotplug_pending {
                 if ($docks->{$opt}->{active}) {
                     die "skip\n" if !$hotplug_features->{usb};
                     thunderbolt_device_unplug($vmid, $opt);
+                    mon_cmd($vmid, 'netdev_del', id => "net-$opt") if $docks->{$opt}->{'nic-bridge'};
                 }
             } elsif (is_valid_drivename($opt)) {
                 my $drive = $opt =~ /^nvme\d+$/ ? parse_drive($opt, $conf->{$opt}) : undef;
@@ -5717,6 +5732,7 @@ sub vmconfig_hotplug_pending {
                     thunderbolt_update_dock_connection($vmid, $conf, $opt, $dock);
                 } elsif ($dock->{active}) {
                     die "skip\n" if $dock->{cards};
+                    die "skip\n" if $dock->{'nic-bridge'};
                     thunderbolt_check_port($vmid, $dock->{root}, $dock->{parent}, $dock->{port});
                     thunderbolt_check_dock_bridge($vmid, $dock->{parent}, $dock->{port});
                     thunderbolt_device_unplug($vmid, $opt);
@@ -7676,8 +7692,9 @@ sub check_mapping_access {
 }
 
 sub check_restore_permissions {
-    my ($rpcenv, $user, $conf) = @_;
+    my ($rpcenv, $user, $conf, $vmid, $pool) = @_;
 
+    PVE::QemuServer::Thunderbolt::DockAccess::check($rpcenv, $user, $vmid, $pool, $conf);
     check_bridge_access($rpcenv, $user, $conf);
     check_mapping_access($rpcenv, $user, $conf);
 }
@@ -7961,6 +7978,10 @@ sub restore_update_config_line {
         $net->{macaddr} = PVE::Tools::random_ether_addr($dc->{mac_prefix}) if $net->{macaddr};
         $netstr = PVE::QemuServer::Network::print_net($net);
         $res .= "$id: $netstr\n";
+    } elsif ($unique && $line =~ m/^(tbdock[0-3]):\s*(\S+)\s*$/) {
+        my ($id, $value) = ($1, $2);
+        my $dock = PVE::QemuServer::Thunderbolt::DockAccess::unique_mac($value, $dc->{mac_prefix});
+        $res .= "$id: $dock\n";
     } elsif ($line =~
         m/^((ide|scsi|virtio|sata|nvme|usbdisk|emmc|sdcard|efidisk|tpmstate)\d+):\s*(\S+)\s*$/
     ) {
@@ -8380,7 +8401,7 @@ sub restore_proxmox_backup_archive {
     }
 
     my $new_conf = restore_merge_config($conffile, $new_conf_raw, $options->{override_conf});
-    check_restore_permissions($rpcenv, $user, $new_conf);
+    check_restore_permissions($rpcenv, $user, $new_conf, $vmid, $options->{pool});
     PVE::QemuConfig->write_config($vmid, $new_conf);
 
     eval { rescan($vmid, 1); };
@@ -8552,7 +8573,7 @@ sub restore_external_archive {
     }
 
     my $new_conf = restore_merge_config($conffile, $new_conf_raw, $options->{override_conf});
-    check_restore_permissions($rpcenv, $user, $new_conf);
+    check_restore_permissions($rpcenv, $user, $new_conf, $vmid, $options->{pool});
     PVE::QemuConfig->write_config($vmid, $new_conf);
 
     eval { rescan($vmid, 1); };
@@ -9012,7 +9033,7 @@ sub restore_vma_archive {
     }
 
     my $new_conf = restore_merge_config($conffile, $new_conf_raw, $opts->{override_conf});
-    check_restore_permissions($rpcenv, $user, $new_conf);
+    check_restore_permissions($rpcenv, $user, $new_conf, $vmid, $opts->{pool});
     PVE::QemuConfig->write_config($vmid, $new_conf);
 
     eval { rescan($vmid, 1); };
@@ -9127,6 +9148,9 @@ sub restore_tar_archive {
     rmtree $tmpdir;
 
     my $new_conf = restore_merge_config($conffile, $new_conf_raw, $opts->{override_conf});
+    PVE::QemuServer::Thunderbolt::DockAccess::check(
+        PVE::RPCEnvironment::get(), $user, $vmid, $opts->{pool}, $new_conf,
+    );
     PVE::QemuConfig->write_config($vmid, $new_conf);
 
     PVE::Cluster::cfs_update(); # make sure we read new file

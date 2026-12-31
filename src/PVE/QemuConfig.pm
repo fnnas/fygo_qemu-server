@@ -292,6 +292,13 @@ sub __snapshot_activate_storages {
         my $current = $class->load_config($rollback_vmid);
         PVE::QemuServer::Thunderbolt::Peer::restored($rollback_vmid, $conf);
         PVE::QemuServer::Thunderbolt::Peer::check_replacement($current, 'snapshot rollback', $conf);
+        if (grep { /^tbdock[0-3]$/ } (keys %$conf, keys %$current)) {
+            my $env = PVE::RPCEnvironment::get();
+            my @removed = grep { /^tbdock[0-3]$/ && !defined($conf->{$_}) } keys %$current;
+            PVE::QemuServer::Thunderbolt::DockAccess::check(
+                $env, $env->get_user(), $rollback_vmid, undef, $conf, $current, \@removed,
+            );
+        }
     }
 
     my $storecfg = PVE::Storage::config();

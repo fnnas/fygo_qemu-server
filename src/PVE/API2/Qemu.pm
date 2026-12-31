@@ -1465,6 +1465,7 @@ __PACKAGE__->register_method({
             );
 
             &$check_vm_modify_config_perm($rpcenv, $authuser, $vmid, $pool, [keys %$param]);
+            PVE::QemuServer::Thunderbolt::DockAccess::check($rpcenv, $authuser, $vmid, $pool, $param);
 
             &$check_vm_create_serial_perm($rpcenv, $authuser, $vmid, $pool, $param);
             check_vm_create_usb_perm($rpcenv, $authuser, $vmid, $pool, $param);
@@ -1495,6 +1496,7 @@ __PACKAGE__->register_method({
             my $conf = PVE::QemuConfig->load_config($vmid);
 
             PVE::QemuServer::Thunderbolt::Peer::check_replacement($conf, 'restore');
+            PVE::QemuServer::Thunderbolt::DockAccess::check($rpcenv, $authuser, $vmid, undef, $conf);
             PVE::QemuConfig->check_protection($conf, $emsg);
 
             die "$emsg vm is running\n" if PVE::QemuServer::check_running($vmid);
@@ -1528,7 +1530,7 @@ __PACKAGE__->register_method({
                         warn "Could not extract backed up config: $@\n";
                         warn "Skipping early checks!\n";
                     } else {
-                        PVE::QemuServer::check_restore_permissions($rpcenv, $authuser, $merged);
+                        PVE::QemuServer::check_restore_permissions($rpcenv, $authuser, $merged, $vmid, $pool);
                     }
                 }
                 if (my $backup_provider = $archive->{'backup-provider'}) {
@@ -2421,6 +2423,9 @@ my $update_vm_api = sub {
         PVE::QemuServer::Thunderbolt::Peer::guard($conf, $param, \@check_delete);
         my $unbound_docks = PVE::QemuServer::Thunderbolt::unbind_deleted_controllers(
             $conf, $param, \@check_delete,
+        );
+        PVE::QemuServer::Thunderbolt::DockAccess::check(
+            $rpcenv, $authuser, $vmid, undef, { %$param, %$unbound_docks }, $conf, \@check_delete,
         );
         PVE::QemuServer::Battery::validate_update($conf, $param, \@check_delete);
         PVE::QemuServer::Wireless::prepare($param);
@@ -4803,6 +4808,7 @@ __PACKAGE__->register_method({
             PVE::QemuServer::check_mapping_access($rpcenv, $authuser, $oldconf);
 
             PVE::QemuServer::check_bridge_access($rpcenv, $authuser, $oldconf);
+            PVE::QemuServer::Thunderbolt::DockAccess::check($rpcenv, $authuser, $newid, $pool, $oldconf);
 
             $check_cpu_model_access->($rpcenv, $authuser, $oldconf);
 
@@ -4851,6 +4857,10 @@ __PACKAGE__->register_method({
                     $newconf->{$opt} = $copy->{$opt};
                 } elsif ($opt =~ /^tbpeer[0-3]$/) {
                     $newconf->{$opt} = PVE::QemuServer::Thunderbolt::Peer::detach_copy($value);
+                } elsif ($opt =~ /^tbdock[0-3]$/) {
+                    my $dc = PVE::Cluster::cfs_read_file('datacenter.cfg');
+                    $newconf->{$opt} =
+                        PVE::QemuServer::Thunderbolt::DockAccess::unique_mac($value, $dc->{mac_prefix});
                 } elsif (PVE::QemuServer::is_valid_drivename($opt)) {
                     my $drive = PVE::QemuServer::parse_drive($opt, $value);
                     die "unable to parse drive options for '$opt'\n" if !$drive;
