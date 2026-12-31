@@ -40,6 +40,7 @@ SOURCES=Agent.pm	\
 	RunState.pm	\
 	StateFile.pm	\
 	Wireless.pm	\
+	Thunderbolt/Peer.pm	\
 	Thunderbolt.pm	\
 	UPS.pm		\
 	USB.pm		\

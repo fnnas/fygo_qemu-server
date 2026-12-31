@@ -282,6 +282,7 @@ sub prepare {
         }
     }
 
+    PVE::QemuServer::Thunderbolt::Peer::check_migration($conf);
     my ($loc_res, $mapped_res, $missing_mappings_by_node) =
         PVE::QemuMigrate::Helpers::check_local_resources($conf, $running, 1);
     my $blocking_resources = [];

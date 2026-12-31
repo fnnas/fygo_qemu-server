@@ -184,6 +184,14 @@ my $dock_format = {
 };
 
 my $peer_format = {
+    'link-id' => {
+        type => 'string',
+        optional => 1,
+        pattern => '^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$',
+        format_description => 'uuid',
+        description => 'Shared cable ID.',
+    },
+    unpaired => { type => 'boolean', optional => 1, description => 'Reserve this port without a peer.' },
     host => { $dock_format->{host}->%*, optional => 0, description => 'Local controller.' },
     port => { $dock_format->{port}->%*, optional => 0, maximum => 2, description => 'Local port.' },
     bridge => PVE::JSONSchema::get_standard_option('pve-bridge-id', { optional => 1 }),
@@ -493,6 +501,12 @@ sub parse_peer {
     my ($value) = @_;
     my $peer = parse_property_string($peer_format, $value);
     my $fields = grep { defined($peer->{$_}) } qw(vmid remote-host remote-port);
+    if ($peer->{unpaired}) {
+        die "Unpaired Thunderbolt ports must be disconnected and have no target\n"
+            if !$peer->{disconnected} || $fields || $peer->{bridge} || $peer->{'link-id'};
+        return $peer;
+    }
+    die "Cannot set a cable ID for a host bridge\n" if $peer->{bridge} && $peer->{'link-id'};
     die "select a bridge or a complete remote Thunderbolt endpoint\n"
         if defined($peer->{bridge}) ? $fields : $fields != 3;
     return $peer;
@@ -501,6 +515,7 @@ sub parse_peer {
 sub peer_spec {
     my ($vmid, $id, $value) = @_;
     my $peer = parse_peer($value);
+    return if $peer->{unpaired};
     my ($host, $port, $remote, $other, $target) =
         $peer->@{qw(host port vmid remote-host remote-port)};
     if (defined($peer->{bridge})) {

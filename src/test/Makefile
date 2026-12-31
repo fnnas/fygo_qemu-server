@@ -38,6 +38,7 @@ test_disk_disconnect:
 .PHONY: test_thunderbolt
 test_thunderbolt:
 	perl -I../ ./run_thunderbolt_tests.pl
+	perl -T -I../ ./run_thunderbolt_peer_tests.pl
 
 test_qmp_client: run_qmp_client_tests.pl
 	perl -I../ ./run_qmp_client_tests.pl

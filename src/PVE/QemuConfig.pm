@@ -272,8 +272,27 @@ sub __snapshot_save_vmstate {
     return $statefile;
 }
 
+our $rollback_vmid;
+
+sub snapshot_rollback {
+    my ($class, $vmid, $snapname) = @_;
+
+    # AbstractConfig's first locked rollback callback receives only the snapshot.
+    # Scope the VMID to this operation so snapshot creation/deletion are unaffected.
+    local $rollback_vmid = $vmid;
+    return $class->SUPER::snapshot_rollback($vmid, $snapname);
+}
+
 sub __snapshot_activate_storages {
     my ($class, $conf, $include_vmstate) = @_;
+
+    # The regular rollback hook runs after vm_stop. Reject conflicting cables
+    # here, before touching storage or stopping a running guest.
+    if (defined($rollback_vmid)) {
+        my $current = $class->load_config($rollback_vmid);
+        PVE::QemuServer::Thunderbolt::Peer::restored($rollback_vmid, $conf);
+        PVE::QemuServer::Thunderbolt::Peer::check_replacement($current, 'snapshot rollback', $conf);
+    }
 
     my $storecfg = PVE::Storage::config();
     my $opts = $include_vmstate ? { 'extra_keys' => ['vmstate'] } : {};
@@ -455,6 +474,8 @@ sub __snapshot_rollback_hook {
     my ($class, $vmid, $conf, $snap, $prepare, $data) = @_;
 
     if ($prepare) {
+        PVE::QemuServer::Thunderbolt::Peer::restored($vmid, $snap);
+        PVE::QemuServer::Thunderbolt::Peer::check_replacement($conf, 'snapshot rollback', $snap);
         PVE::QemuServer::GroupPolicy::start($vmid, $snap);
         # we save the machine of the current config
         $data->{oldmachine} = $conf->{machine};

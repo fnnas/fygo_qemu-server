@@ -102,6 +102,7 @@ use PVE::QemuServer::RNG qw(parse_rng print_rng_device_commandline print_rng_obj
 use PVE::QemuServer::RunState;
 use PVE::QemuServer::StateFile;
 use PVE::QemuServer::Thunderbolt;
+use PVE::QemuServer::Thunderbolt::Peer;
 use PVE::QemuServer::Wireless;
 use PVE::QemuServer::UPS;
 use PVE::QemuServer::USB;
@@ -4679,20 +4680,18 @@ my sub thunderbolt_check_port {
     }
 }
 
-my sub thunderbolt_peer_remove {
-    my ($vmid, $id, $spec) = @_;
+sub thunderbolt_peer_remove {
+    my ($vmid, $id, $spec, $restore) = @_;
     return if !$spec;
     thunderbolt_device_unplug($vmid, $id);
     if ($spec->{netdev}) {
         mon_cmd($vmid, 'netdev_del', id => "tbnet-$id");
         return;
     }
-    my $chars = mon_cmd($vmid, 'query-chardev');
-    mon_cmd($vmid, 'chardev-remove', id => "char-$id")
-        if grep { $_->{label} eq "char-$id" } @$chars;
+    PVE::QemuServer::Thunderbolt::Peer::release_socket($vmid, $id, $restore ? $spec : undef);
 }
 
-my sub thunderbolt_peer_add {
+sub thunderbolt_peer_add {
     my ($vmid, $id, $spec) = @_;
     if (my $netdev = $spec->{netdev}) {
         my %opts = split(/[=,]/, $netdev);
@@ -5539,6 +5538,7 @@ sub vmconfig_hotplug_pending {
                     $conf->{name},
                 );
             } elsif ($opt =~ /^tbpeer\d+$/) {
+                die "skip\n" if PVE::QemuServer::Thunderbolt::Peer::managed($conf, $opt);
                 die "skip\n" if !$hotplug_features->{usb};
                 my $old = PVE::QemuServer::Thunderbolt::peer_spec($vmid, $opt, $conf->{$opt});
                 thunderbolt_peer_remove($vmid, $opt, $old);
@@ -5682,6 +5682,7 @@ sub vmconfig_hotplug_pending {
                 mon_cmd($vmid, 'qom-set',
                     path => "/machine/peripheral/$opt", property => 'state', value => $state);
             } elsif ($opt =~ /^tbpeer\d+$/) {
+                die "skip\n" if PVE::QemuServer::Thunderbolt::Peer::managed($conf, $opt);
                 die "skip\n" if !$hotplug_features->{usb};
                 my %next = (%$conf, $opt => $value);
                 my (undef, undef, undef, $peers) =
@@ -8040,6 +8041,9 @@ sub restore_merge_config {
     }
     PVE::QemuServer::NVMe::restore_config($backup_conf, $excluded_nvme);
 
+    if ($filename =~ m{(?:^|/)(\d+)\.conf$}) {
+        PVE::QemuServer::Thunderbolt::Peer::restored($1, $backup_conf);
+    }
     return $backup_conf;
 }
 

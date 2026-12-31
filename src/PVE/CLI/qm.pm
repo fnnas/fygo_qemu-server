@@ -1368,6 +1368,19 @@ our $cmddef = {
         $upid_exit,
     ],
 
+    tbpeer => {
+        ports => [
+            'PVE::API2::Qemu', 'tbpeer_show', ['vmid'], { %node, id => 'ports' },
+            sub { print JSON::to_json($_[0], { pretty => 1, canonical => 1 }); },
+        ],
+        map {
+            my $args = /^(?:list|add)$/ ? ['vmid'] : ['vmid', 'id'];
+            $_ => [
+                'PVE::API2::Qemu', "tbpeer_$_", $args, { %node },
+                sub { print JSON::to_json($_[0], { pretty => 1, canonical => 1 }); },
+            ]
+        } qw(list show add set delete repair revert)
+    },
     set => ["PVE::API2::Qemu", 'update_vm', ['vmid'], {%node}],
 
     config => [

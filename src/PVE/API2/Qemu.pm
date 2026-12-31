@@ -1171,6 +1171,7 @@ sub assert_scsi_feature_compatibility {
 }
 
 __PACKAGE__->register_method(PVE::QemuServer::GroupPolicy::report_method());
+__PACKAGE__->register_method($_) for PVE::QemuServer::Thunderbolt::Peer::methods();
 
 __PACKAGE__->register_method({
     name => 'vmlist',
@@ -1453,6 +1454,7 @@ __PACKAGE__->register_method({
 
             PVE::QemuServer::Battery::validate_config($param);
             PVE::QemuServer::Wireless::prepare($param);
+            PVE::QemuServer::Thunderbolt::Peer::guard({}, $param, []);
             check_thunderbolt_peers($rpcenv, $authuser, $vmid, $param);
             PVE::QemuServer::UPS::parse($param->{ups0});
             PVE::QemuServer::Thunderbolt::validate_pci_changes($param, $param);
@@ -1492,6 +1494,7 @@ __PACKAGE__->register_method({
         my $restorefn = sub {
             my $conf = PVE::QemuConfig->load_config($vmid);
 
+            PVE::QemuServer::Thunderbolt::Peer::check_replacement($conf, 'restore');
             PVE::QemuConfig->check_protection($conf, $emsg);
 
             die "$emsg vm is running\n" if PVE::QemuServer::check_running($vmid);
@@ -1800,6 +1803,7 @@ __PACKAGE__->register_method({
             { subdir => 'config' },
             { subdir => 'cloudinit' },
             { subdir => 'pending' },
+            { subdir => 'tbpeer' },
             { subdir => 'status' },
             { subdir => 'unlink' },
             { subdir => 'vncproxy' },
@@ -2414,6 +2418,7 @@ my $update_vm_api = sub {
             }
         }
 
+        PVE::QemuServer::Thunderbolt::Peer::guard($conf, $param, \@check_delete);
         my $unbound_docks = PVE::QemuServer::Thunderbolt::unbind_deleted_controllers(
             $conf, $param, \@check_delete,
         );
@@ -3150,11 +3155,12 @@ __PACKAGE__->register_method({
             my $storecfg = PVE::Storage::config();
 
             syslog('info', "destroy VM $vmid: $upid\n");
-            PVE::QemuConfig->lock_config(
-                $vmid,
+            my $ha_managed;
+            PVE::QemuServer::Thunderbolt::Peer::destroy(
+                $rpcenv, $authuser, $vmid,
                 sub {
                     # repeat, config might have changed
-                    my $ha_managed = $early_checks->();
+                    $ha_managed = $early_checks->();
 
                     my $purge_unreferenced = $param->{'destroy-unreferenced-disks'};
 
@@ -3166,6 +3172,8 @@ __PACKAGE__->register_method({
                         $purge_unreferenced,
                     );
 
+                },
+                sub {
                     PVE::AccessControl::remove_vm_access($vmid);
                     PVE::Firewall::remove_vmfw_conf($vmid);
                     if ($param->{purge}) {
@@ -4841,6 +4849,8 @@ __PACKAGE__->register_method({
                     my $copy = { $opt => $value };
                     PVE::QemuServer::Wireless::prepare($copy, 1);
                     $newconf->{$opt} = $copy->{$opt};
+                } elsif ($opt =~ /^tbpeer[0-3]$/) {
+                    $newconf->{$opt} = PVE::QemuServer::Thunderbolt::Peer::detach_copy($value);
                 } elsif (PVE::QemuServer::is_valid_drivename($opt)) {
                     my $drive = PVE::QemuServer::parse_drive($opt, $value);
                     die "unable to parse drive options for '$opt'\n" if !$drive;
@@ -6147,6 +6157,7 @@ __PACKAGE__->register_method({
 
         # try to detect errors early
 
+        PVE::QemuServer::Thunderbolt::Peer::check_migration($conf);
         PVE::QemuConfig->check_lock($conf);
 
         if (PVE::QemuServer::check_running($vmid)) {
@@ -6300,6 +6311,7 @@ __PACKAGE__->register_method({
 
         # test if VM exists
         my $conf = PVE::QemuConfig->load_config($source_vmid);
+        PVE::QemuServer::Thunderbolt::Peer::check_migration($conf);
 
         PVE::QemuConfig->check_lock($conf);
 
@@ -7383,6 +7395,7 @@ __PACKAGE__->register_method({
 
             PVE::QemuConfig->check_lock($conf);
 
+            PVE::QemuServer::Thunderbolt::Peer::check_replacement($conf, 'template conversion');
             die "unable to create template, because VM contains snapshots\n"
                 if $conf->{snapshots} && scalar(keys %{ $conf->{snapshots} });
 
